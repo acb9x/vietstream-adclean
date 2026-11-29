@@ -56,7 +56,10 @@ async function getStreams(tmdbId, mediaType, season, episode) {
       seen[s.url] = true;
       return true;
     });
-    console.log('VietStream: tong cong ' + streams.length + ' stream');
+    if (streams.length) {
+      streams = await Promise.all(streams.map(cleanStreamViaWorker));
+    }
+    console.log('VietStream: tong cong ' + streams.length + ' stream (da loc QC)');
   } catch (e) {
     console.error('VietStream getStreams error: ' + (e && e.message));
   }
@@ -224,22 +227,118 @@ function pickEpisode(items, epNum, isMovie) {
   return pool[0] || null;
 }
 
-var ADCLEAN_PROXY = 'https://vietstream-adclean.vietstream-adclean.workers.dev/clean.m3u8';
+var ADCLEAN_API = 'https://vietstream-adclean.vietstream-adclean.workers.dev/clean';
 
-function wrapAdClean(rawUrl, referer) {
-  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return rawUrl;
-  if (rawUrl.indexOf(ADCLEAN_PROXY) === 0) return rawUrl;
-  if (/\.(?:mp4|mkv|webm)(?:$|\?)/i.test(rawUrl)) return rawUrl;
-  var q = ADCLEAN_PROXY + '?url=' + encodeURIComponent(rawUrl);
-  if (referer) q += '&ref=' + encodeURIComponent(referer);
-  return q;
+function resolveAbsUrl(rel, base) {
+  if (!rel) return base;
+  if (/^https?:\/\//i.test(rel)) return rel;
+  try {
+    return new URL(rel, base).href;
+  } catch (e) {
+    var m = String(base).match(/^(https?:\/\/[^\/]+)(\/.*)?$/i);
+    if (!m) return rel;
+    if (rel.charAt(0) === '/') return m[1] + rel;
+    var path = m[2] || '/';
+    var dir = path.slice(0, path.lastIndexOf('/') + 1);
+    return m[1] + dir + rel;
+  }
+}
+
+async function cleanStreamViaWorker(stream) {
+  try {
+    if (!stream || !stream.url || !/^https?:\/\//i.test(stream.url)) return stream;
+    if (/\.(?:mp4|mkv|webm)(?:$|\?)/i.test(stream.url)) return stream;
+    var hdrs = stream.headers || { 'User-Agent': UA };
+    var referer = hdrs.Referer || hdrs.referer || '';
+
+    var res1 = await fetch(stream.url, { method: 'GET', headers: hdrs });
+    if (!res1 || !res1.ok) return stream;
+    var text1 = await res1.text();
+    if (!text1 || text1.trim().indexOf('#EXTM3U') !== 0) return stream;
+
+    var mediaUrl = res1.url || stream.url;
+    var mediaText = text1;
+
+    if (text1.indexOf('#EXT-X-STREAM-INF') >= 0) {
+      var mLines = text1.split(/\r?\n/);
+      var bestUri = null;
+      var bestBw = -1;
+      var curBw = 0;
+      for (var i = 0; i < mLines.length; i++) {
+        var ln = mLines[i].trim();
+        if (!ln) continue;
+        if (ln.indexOf('#EXT-X-STREAM-INF') === 0) {
+          var bm = ln.match(/BANDWIDTH=(\d+)/i);
+          curBw = bm ? parseInt(bm[1], 10) : 0;
+        } else if (ln.charAt(0) !== '#') {
+          if (curBw >= bestBw) {
+            bestBw = curBw;
+            bestUri = ln;
+          }
+        }
+      }
+      if (!bestUri) return stream;
+      var subUrl = resolveAbsUrl(bestUri, mediaUrl);
+      var res2 = await fetch(subUrl, { method: 'GET', headers: hdrs });
+      if (!res2 || !res2.ok) return stream;
+      var text2 = await res2.text();
+      if (!text2 || text2.trim().indexOf('#EXTM3U') !== 0) return stream;
+      mediaUrl = res2.url || subUrl;
+      mediaText = text2;
+    }
+
+    var hasAdsOrDisc =
+      mediaText.indexOf('#EXT-X-DISCONTINUITY') >= 0 ||
+      /(?:^|\/)convertv\d+\//i.test(mediaText) ||
+      /(?:^|\/)(?:v\d+\/[0-9a-f]{12,}\/segment_\d+\.|adjump|quangcao|i999)/i.test(mediaText);
+    if (!hasAdsOrDisc) {
+      return stream;
+    }
+
+    var canRestoreConvertv = false;
+    var convMatch = mediaText.match(/^[ \t]*([^\r\n#]*convertv\d+\/[^/?#\r\n]+\.[a-z0-9]{2,5})/im);
+    if (convMatch) {
+      var cleanRel = convMatch[1].replace(/(^|\/)convertv\d+\//i, '$1');
+      var cleanSampleUrl = resolveAbsUrl(cleanRel, mediaUrl);
+      try {
+        var probeHdrs = { 'User-Agent': UA, Range: 'bytes=0-1' };
+        if (referer) probeHdrs.Referer = referer;
+        var pr = await fetch(cleanSampleUrl, { method: 'GET', headers: probeHdrs });
+        if (pr && (pr.status === 200 || pr.status === 206)) {
+          canRestoreConvertv = true;
+        }
+      } catch (e) { /* keep false fallback */ }
+    }
+
+    var postRes = await fetch(ADCLEAN_API, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'User-Agent': UA },
+      body: JSON.stringify({
+        url: mediaUrl,
+        ref: referer,
+        body: mediaText,
+        canRestoreConvertv: canRestoreConvertv
+      })
+    });
+    if (!postRes || !postRes.ok) return stream;
+    var data = await postRes.json();
+    if (data && data.ok && data.playUrl) {
+      stream.url = data.playUrl;
+      if (data.removedAds > 0 || data.restoredBanners > 0) {
+        stream.title = stream.title + ' • Sạch QC';
+      }
+    }
+  } catch (e) {
+    console.warn('VietStream adclean fallback: ' + (e && e.message));
+  }
+  return stream;
 }
 
 function makeStream(provName, referer, movieName, epLabel, audio, quality, url) {
   return {
     name: 'VietStream Sạch · ' + provName,
     title: [epLabel, audio, quality].filter(Boolean).join(' • ') + (movieName ? ' • ' + movieName : ''),
-    url: wrapAdClean(url, referer),
+    url: url,
     quality: quality || 'HD',
     type: 'hls',
     language: 'vi',

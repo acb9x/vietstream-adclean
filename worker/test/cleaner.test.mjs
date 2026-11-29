@@ -230,3 +230,81 @@ test('Worker HTTP endpoint serves health check and rejects non-HLS responses wit
     globalThis.fetch = origFetch;
   }
 });
+
+test('POST /clean strips ads, stores clean playlist in KV, and serves it at GET /p/<id>.m3u8', async () => {
+  const store = new Map();
+  const env = {
+    PLAYLIST_CACHE: {
+      async put(k, v) {
+        store.set(k, v);
+      },
+      async get(k) {
+        return store.has(k) ? store.get(k) : null;
+      }
+    }
+  };
+
+  const dirtyMedia = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    '#EXTINF:4.0,',
+    'a.ts',
+    '#EXT-X-DISCONTINUITY',
+    '#EXTINF:5.0,',
+    'convertv9/b.ts',
+    '#EXT-X-DISCONTINUITY',
+    '#EXT-X-KEY:METHOD=NONE',
+    '#EXTINF:5.0,',
+    '/v9/d3b54219ece57fa7c8af6d2076384ce0/segment_0001.ts',
+    '#EXT-X-DISCONTINUITY',
+    '#EXTINF:4.0,',
+    'c.ts',
+    '#EXT-X-ENDLIST'
+  ].join('\n');
+
+  const postRes = await worker.fetch(
+    new Request(`${WORKER_ORIGIN}/clean`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: MEDIA_URL,
+        ref: REFERER,
+        body: dirtyMedia,
+        canRestoreConvertv: true
+      })
+    }),
+    env
+  );
+  assert.equal(postRes.status, 200);
+  const data = await postRes.json();
+  assert.equal(data.ok, true);
+  assert.equal(data.removedAds, 1);
+  assert.equal(data.restoredBanners, 1);
+  assert.match(data.playUrl, /^https:\/\/vietstream-adclean\.example\.workers\.dev\/p\/[a-f0-9]{16,32}\.m3u8$/);
+
+  const getRes = await worker.fetch(new Request(data.playUrl), env);
+  assert.equal(getRes.status, 200);
+  assert.match(getRes.headers.get('Content-Type') || '', /application\/vnd\.apple\.mpegurl/i);
+  assert.equal(getRes.headers.get('X-Content-Type-Options'), 'nosniff');
+  const body = await getRes.text();
+  assert.equal(body.includes('/v9/'), false);
+  assert.equal(body.includes('convertv9/'), false);
+  assert.equal(body.includes('#EXT-X-DISCONTINUITY'), false);
+  assert.equal(body.includes('https://s6.kkphimplayer6.com/20250527/FdiIoih4/3500kb/hls/b.ts'), true);
+
+  // Reject non-HLS payload on POST /clean
+  const badPost = await worker.fetch(
+    new Request(`${WORKER_ORIGIN}/clean`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: MEDIA_URL, body: '<script>alert(1)</script>' })
+    }),
+    env
+  );
+  assert.equal(badPost.status, 415);
+
+  // Missing key returns 404
+  const miss = await worker.fetch(new Request(`${WORKER_ORIGIN}/p/0000000000000000.m3u8`), env);
+  assert.equal(miss.status, 404);
+});
+
