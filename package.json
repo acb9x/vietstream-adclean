@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test worker/test/*.test.mjs",
+    "test": "node --test worker/test/*.test.mjs local-addon/test/*.test.mjs",
+    "start:local": "node local-addon/src/server.js",
     "deploy": "npx wrangler deploy"
   },
   "devDependencies": {
