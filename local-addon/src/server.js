@@ -196,15 +196,27 @@ export function startServer(host = process.env.HOST || '127.0.0.1', port = Numbe
       const reqHost = req.headers.host || `${host}:${port}`;
       const origin = `http://${reqHost}`;
       const out = await handleAddonHttp({ method: req.method, url: req.url, origin });
-      res.writeHead(out.status, out.headers);
-      if (req.method === 'HEAD') {
+      const bodyBuf = Buffer.isBuffer(out.body) ? out.body : Buffer.from(String(out.body ?? ''), 'utf8');
+      const headers = { ...out.headers };
+      if (out.status !== 204 && out.status !== 304) {
+        headers['Content-Length'] = String(bodyBuf.length);
+      }
+      res.writeHead(out.status, headers);
+      if (req.method === 'HEAD' || out.status === 204 || out.status === 304) {
         res.end();
       } else {
-        res.end(out.body);
+        res.end(bodyBuf);
       }
     } catch (err) {
-      res.writeHead(500, corsHeaders({ 'Content-Type': 'text/plain; charset=utf-8' }));
-      res.end(`Internal error: ${err?.message || err}`);
+      const errBuf = Buffer.from(`Internal error: ${err?.message || err}`, 'utf8');
+      res.writeHead(
+        500,
+        corsHeaders({
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Content-Length': String(errBuf.length)
+        })
+      );
+      res.end(req.method === 'HEAD' ? undefined : errBuf);
     }
   });
 
