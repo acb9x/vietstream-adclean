@@ -308,3 +308,81 @@ test('POST /clean strips ads, stores clean playlist in KV, and serves it at GET 
   assert.equal(miss.status, 404);
 });
 
+test('Worker exposes Stremio /manifest.json and retries/falls back cleanly on /clean.m3u8', async () => {
+  const manRes = await worker.fetch(new Request(`${WORKER_ORIGIN}/manifest.json`));
+  assert.equal(manRes.status, 200);
+  const man = await manRes.json();
+  assert.equal(man.id, 'org.acb9x.vietstream.adclean');
+  assert.equal(man.name, 'Phim Việt');
+  assert.deepEqual(man.resources, ['stream']);
+  assert.deepEqual(man.types, ['movie', 'series']);
+
+  const origFetch = globalThis.fetch;
+  const kvStore = new Map();
+  const env = {
+    PLAYLIST_CACHE: {
+      async put(k, v) { kvStore.set(k, v); },
+      async get(k) { return kvStore.has(k) ? kvStore.get(k) : null; }
+    }
+  };
+
+  try {
+    // 1. Fails 1x with 404 then succeeds on 2nd try and populates KV cache
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls++;
+      if (calls <= 1) return new Response('Not Found', { status: 404 });
+      return new Response('#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.0,\na.ts\n#EXT-X-ENDLIST\n', {
+        status: 200,
+        headers: { 'content-type': 'application/vnd.apple.mpegurl' }
+      });
+    };
+    const r1 = await worker.fetch(
+      new Request(`${WORKER_ORIGIN}/clean.m3u8?url=${encodeURIComponent(MEDIA_URL)}&ref=${encodeURIComponent('https://kkphim2.com/')}`),
+      env
+    );
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers.get('X-AdClean-Cache'), 'MISS');
+    assert.equal(calls, 2);
+
+    // Second fetch hits KV cache immediately without calling upstream
+    const r2 = await worker.fetch(
+      new Request(`${WORKER_ORIGIN}/clean.m3u8?url=${encodeURIComponent(MEDIA_URL)}&ref=${encodeURIComponent('https://kkphim2.com/')}`),
+      env
+    );
+    assert.equal(r2.status, 200);
+    assert.equal(r2.headers.get('X-AdClean-Cache'), 'HIT');
+    assert.equal(calls, 2);
+
+    // 2. When KKPhim direct returns 404, Tier 2 relay serves ad-free playlist and rewrites nested URL back to our worker
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('stremio-k20-1k.jteamsoft.workers.dev')) {
+        return new Response(
+          '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nhttps://stremio-k20-1k.jteamsoft.workers.dev/proxy-playlist.m3u8?url=https%3A%2F%2Fs6.kkphimplayer6.com%2Fsub%2Findex.m3u8&referer=https%3A%2F%2Fkkphim2.com%2F&directSeg=1\n',
+          { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl' } }
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+    const rRelay = await worker.fetch(
+      new Request(`${WORKER_ORIGIN}/clean.m3u8?url=${encodeURIComponent('https://s6.kkphimplayer6.com/relay/index.m3u8')}`),
+      env
+    );
+    assert.equal(rRelay.status, 200);
+    assert.equal(rRelay.headers.get('X-AdClean-Mode'), 'relay');
+    const relayText = await rRelay.text();
+    assert.equal(relayText.includes(`${WORKER_ORIGIN}/clean.m3u8?url=https%3A%2F%2Fs6.kkphimplayer6.com%2Fsub%2Findex.m3u8`), true);
+
+    // 3. If both direct and Tier 2 relay fail, Tier 3 gracefully 302 redirects to origin instead of breaking playback
+    globalThis.fetch = async () => new Response('Not Found', { status: 404 });
+    const r3 = await worker.fetch(
+      new Request(`${WORKER_ORIGIN}/clean.m3u8?url=${encodeURIComponent('https://s6.kkphimplayer6.com/other/index.m3u8')}`),
+      env
+    );
+    assert.equal(r3.status, 302);
+    assert.equal(r3.headers.get('Location'), 'https://s6.kkphimplayer6.com/other/index.m3u8');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
