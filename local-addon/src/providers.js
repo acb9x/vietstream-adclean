@@ -48,10 +48,10 @@ function loadTmdbApiKey() {
 export function buildManifest() {
   return {
     id: 'org.acb9x.vietstream.adclean',
-    version: '1.0.0',
-    name: 'VietStream Sạch · Tự Nối Tập',
+    version: '1.1.0',
+    name: 'Phim Việt',
     description:
-      'Nguồn phim Việt (KKphim, Phim4K, NguonC, VnStream) tự động xóa sạch 100% quảng cáo i999.ai bằng IP Việt Nam và hỗ trợ bingeGroup tự nối tập liên tiếp không hỏi chọn lại nguồn.',
+      'Tích hợp toàn bộ nguồn phim Việt (KKphim, Phim4K, NguonC, VnStream) — xóa sạch 100% quảng cáo i999.ai và tự nối tập liên tiếp.',
     logo: 'https://raw.githubusercontent.com/acb9x/vietstream-adclean/main/nuvio-plugin/logo.svg',
     resources: ['stream'],
     types: ['movie', 'series'],
@@ -120,7 +120,7 @@ export function buildStremioStream({
   if (referer) reqHeaders.Referer = referer;
 
   return {
-    name: `VietStream Sạch · ${provName}\n${q} · ${a}`,
+    name: `${provName}\n${q} · ${a}`,
     description: `${[epLabel, movieName].filter(Boolean).join(' • ')}\n🛡️ Sạch QC · Tự nối tập`,
     url: playUrl,
     behaviorHints: {
@@ -472,6 +472,58 @@ async function phim4kStreams(info, season, episode, origin) {
   return out;
 }
 
+function unpackDeanEdwards(packed) {
+  const m = packed.match(
+    /eval\(function\(p,a,c,k,e,d\)[\s\S]*?\}\('([\s\S]*?)',(\d+),(\d+),'([\s\S]*?)'\.split\('\|'\)/
+  );
+  if (!m) return packed;
+  let p = m[1];
+  const a = parseInt(m[2], 10);
+  let c = parseInt(m[3], 10);
+  const keys = m[4].split('|');
+  const enc = (val) =>
+    (val < a ? '' : enc(Math.floor(val / a))) +
+    ((val = val % a) > 35 ? String.fromCharCode(val + 29) : val.toString(36));
+  while (c--) {
+    if (keys[c]) p = p.replace(new RegExp('\\b' + enc(c) + '\\b', 'g'), keys[c]);
+  }
+  return p;
+}
+
+async function extractStreamC(embedUrl, referer) {
+  try {
+    const origin = new URL(embedUrl).origin;
+    const html = await fetchText(embedUrl, {
+      'User-Agent': UA,
+      Referer: referer,
+      Origin: 'https://phim.nguonc.com'
+    }, 6000);
+    if (!html) return null;
+
+    const obf = html.match(/data-obf=["']([^"']+)["']/i);
+    if (obf) {
+      try {
+        const obj = JSON.parse(Buffer.from(obf[1], 'base64').toString('utf8'));
+        if (obj?.sUb) return `${origin}/${obj.sUb}`;
+      } catch {
+        // ignore
+      }
+    }
+    if (html.includes('eval(function(p,a,c,k,e,d)')) {
+      const unpacked = unpackDeanEdwards(html);
+      const sub = unpacked.match(/["'](eyJoIjoi[^"']+)["']/);
+      if (sub) return `${origin}/${sub[1]}`;
+      const direct = unpacked.match(/(https?:\/\/[^"'\s)]+\.m3u8[^"'\s)]*)/i);
+      if (direct) return direct[1];
+    }
+    const plain = html.match(/(https?:\/\/[^"'\s)]+\.m3u8[^"'\s)]*)/i);
+    if (plain) return plain[1];
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 async function nguoncStreams(info, season, episode, origin) {
   const api = 'https://phim.nguonc.com/api';
   const referer = 'https://phim.nguonc.com/';
@@ -509,7 +561,10 @@ async function nguoncStreams(info, season, episode, origin) {
   const out = [];
   for (const server of m.episodes || []) {
     const ep = pickEpisode(server.items || [], isMovie ? null : episode, isMovie);
-    if (!ep?.m3u8) continue;
+    if (!ep) continue;
+    let rawUrl = ep.m3u8 || null;
+    if (!rawUrl && ep.embed) rawUrl = await extractStreamC(ep.embed, referer);
+    if (!rawUrl) continue;
     out.push(
       buildStremioStream({
         origin,
@@ -519,7 +574,107 @@ async function nguoncStreams(info, season, episode, origin) {
         epLabel: isMovie ? ep.name || 'Full' : `Tập ${episode}`,
         audio: detectAudio(server.server_name, detectAudio(m.language, 'Vietsub')),
         quality: m.quality || 'HD',
-        rawUrl: ep.m3u8
+        rawUrl
+      })
+    );
+  }
+  return out;
+}
+
+function unescapeSsr(body) {
+  let b = String(body || '');
+  while (b.includes('\\"')) {
+    b = b.replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+  }
+  return b;
+}
+
+async function vnstreamWatch(site, headers, slug, epId) {
+  let html = await fetchText(`${site}/xem-phim/${encodeURIComponent(slug)}.${epId}`, headers, 6000);
+  if (!html) return null;
+  let m = html.match(/"link"\s*:\s*\\?"(https?:\/\/[^"\\]+?\.m3u8[^"\\]*)\\?"/);
+  if (m) return m[1];
+  m = html.match(/"link"\s*:\s*"(https?:\/\/[^"]+?\.m3u8[^"]*)"/);
+  if (m) return m[1];
+  html = unescapeSsr(html);
+  m = html.match(/"type":"([^"]+)","link":"([^"]+)"/);
+  if (!m) return null;
+  if (/m3u8/i.test(m[1])) return m[2];
+  if (/embed/i.test(m[1])) {
+    const embedHtml = await fetchText(m[2], headers, 6000);
+    if (!embedHtml) return null;
+    const bm = embedHtml.match(/baseUrl\s*=\s*"([^"]+)"/);
+    const vh = embedHtml.match(/videoHash\s*=\s*"([^"]+)"/);
+    if (bm && vh) return `${bm[1]}/stream/${vh[1]}/master.m3u8`;
+    const direct = embedHtml.match(/https?:\/\/[^"'\s]+\.m3u8[^"'\s]*/i);
+    if (direct) return direct[0];
+  }
+  return null;
+}
+
+async function vnstreamStreams(info, season, episode, origin) {
+  const api = 'https://egluy2hhb21vaw5ndw9pbmhl.darkbytes.xyz/api/v1';
+  const site = 'https://cobephim.biz';
+  const referer = 'https://cobephim.biz/';
+  const headers = { 'User-Agent': UA, Referer: referer };
+  const isMovie = info.mediaType !== 'tv';
+
+  const cacheKey = `vnstream:${info.titles[0]}:${info.year}:${season}:${!isMovie}`;
+  let cached = getCached(detailCache, cacheKey, DETAIL_TTL_MS);
+
+  if (!cached) {
+    const searchResults = await Promise.all(
+      info.titles.map((t) => fetchJson(`${api}/movies/search?q=${encodeURIComponent(t)}`, headers, 5000))
+    );
+    const items = [];
+    for (const d of searchResults) {
+      for (const i of d?.result || []) {
+        if (i?.slug) {
+          items.push({ slug: i.slug, name: i.name, originalName: i.origin_name, year: i.publish_year || i.year, id: i.id });
+        }
+      }
+    }
+    const cands = rankCandidates(items, info.titles, info.year, season, !isMovie);
+    const movie = cands[0];
+    if (!movie?.id) return [];
+    const eps = await fetchJson(`${api}/episodes/by-idMovie/${movie.id}`, headers, 5000);
+    if (!Array.isArray(eps) || !eps.length) return [];
+    cached = { movie, eps };
+    setCached(detailCache, cacheKey, cached);
+  }
+
+  const { movie, eps } = cached;
+  let pool = eps;
+  if (!isMovie) {
+    const s = parseInt(season, 10) || 1;
+    const target = parseInt(episode, 10) || 1;
+    const bySeason = eps.filter((e) => (parseInt(e.season_number, 10) || 1) === s);
+    pool = bySeason.length ? bySeason : eps;
+    const byNum = pool.filter((e) => parseEpNum(e.name) === target || parseEpNum(e.slug) === target);
+    pool = byNum.length ? byNum : pool;
+  } else {
+    const full = eps.filter((e) => /full|tap-full/i.test(`${e.name} ${e.slug}`));
+    pool = full.length ? full : eps;
+  }
+
+  const out = [];
+  const usedServers = new Set();
+  for (const ep of pool) {
+    if (out.length >= 2) break;
+    if (usedServers.has(ep.server)) continue;
+    usedServers.add(ep.server);
+    const rawUrl = await vnstreamWatch(site, headers, movie.slug, ep.id);
+    if (!rawUrl) continue;
+    out.push(
+      buildStremioStream({
+        origin,
+        provName: 'VnStream',
+        referer,
+        movieName: movie.name,
+        epLabel: isMovie ? 'Full' : `Tập ${parseEpNum(ep.name) || episode}`,
+        audio: detectAudio(ep.server, 'Vietsub'),
+        quality: 'HD',
+        rawUrl
       })
     );
   }
@@ -534,7 +689,8 @@ export async function getStremioStreams(stremioType, rawId, origin) {
   const results = await Promise.allSettled([
     kkphimStreams(info, parsed.season, parsed.episode, origin),
     phim4kStreams(info, parsed.season, parsed.episode, origin),
-    nguoncStreams(info, parsed.season, parsed.episode, origin)
+    nguoncStreams(info, parsed.season, parsed.episode, origin),
+    vnstreamStreams(info, parsed.season, parsed.episode, origin)
   ]);
 
   const seen = new Set();

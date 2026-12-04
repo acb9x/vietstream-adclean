@@ -1,14 +1,14 @@
 {
-  "name": "VietStream — Không Quảng Cáo",
-  "version": "1.2.0",
-  "description": "Plugin nguồn phim Việt cho Nuvio (KKphim, OPhim, NguonC, Phim4K, VnStream, Tophim) đã tự động lọc sạch quảng cáo i999.ai và khôi phục bản gốc không chữ tài trợ qua Cloudflare Workers.",
+  "name": "Phim Việt",
+  "version": "1.3.0",
+  "description": "Nguồn phim Việt sạch quảng cáo cho Điện thoại & TV (tự động ẩn trên Windows Desktop vì đã dùng Addon Phim Việt tự nối tập).",
   "author": "acb9x (forked from henryhnguy)",
   "scrapers": [
     {
       "id": "vietstream",
-      "name": "VietStream Sạch QC (KKphim · Tophim · NguonC · Phim4K · VnStream)",
-      "description": "Tổng hợp stream m3u8 phim Việt (Vietsub, Lồng tiếng, Thuyết minh) tự động xóa sạch quảng cáo toàn màn hình và dòng chữ tài trợ mà vẫn tải video trực tiếp tốc độ gốc.",
-      "version": "1.2.0",
+      "name": "Phim Việt",
+      "description": "Tổng hợp phim Việt sạch quảng cáo (KKphim, NguonC, Phim4K, VnStream) cho Mobile & TV.",
+      "version": "1.3.0",
       "author": "acb9x",
       "supportedTypes": ["movie", "tv"],
       "filename": "providers/vietstream.js",
@@ -17,7 +17,7 @@
       "contentLanguage": ["vi"],
       "formats": ["hls"],
       "limited": false,
-      "disabledPlatforms": [],
+      "disabledPlatforms": ["desktop", "windows"],
       "supportsExternalPlayer": true
     }
   ]
