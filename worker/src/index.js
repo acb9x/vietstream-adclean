@@ -507,7 +507,8 @@ export default {
             'GET /stream/:type/:id.json',
             'POST /clean',
             'GET /p/<id>.m3u8',
-            'GET /clean.m3u8?url=...&ref=...'
+            'GET /clean.m3u8?url=...&ref=...',
+            'GET /yan.m3u8?src=...&ref=...'
           ]
         }),
         {

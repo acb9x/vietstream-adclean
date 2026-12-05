@@ -34,10 +34,10 @@ function base64DecodeUtf8(b64) {
 export function buildManifest() {
   return {
     id: 'org.acb9x.vietstream.adclean',
-    version: '1.5.0',
+    version: '1.6.0',
     name: 'Phim Việt',
     description:
-      'Nguồn phim Việt 100% Cloud cho cả PC, Điện thoại & Google TV (YanHH3D 4K, KKphim, Phim4K, NguonC, VnStream) — lọc sạch quảng cáo và tự nối tập liên tiếp.',
+      'Nguồn phim Việt 100% Cloud cho cả PC, Điện thoại & Google TV (YanHH3D 4K, KKphim, HHTQ.net 1080p, HHHTQ Archive MP4, Phim4K, NguonC, VnStream) — lọc sạch quảng cáo và tự nối tập liên tiếp.',
     logo: 'https://raw.githubusercontent.com/acb9x/vietstream-adclean/main/nuvio-plugin/logo.svg',
     resources: ['stream'],
     types: ['movie', 'series'],
@@ -904,6 +904,350 @@ async function yanhh3dStreams(info, season, episode, origin) {
   return out;
 }
 
+const HHTQ_NET_ORIGIN = 'https://hoathinhtrungquoc.net';
+
+export function parseHhtqNetSearchResults(html) {
+  const items = [];
+  const seen = new Set();
+  const artRe = /<article\b[\s\S]*?<\/article>/gi;
+  let am;
+  while ((am = artRe.exec(String(html || '')))) {
+    const block = am[0];
+    let href = null;
+    let name = null;
+    const m1 = block.match(/<a\b[^>]*\bhref="(https?:\/\/hoathinhtrungquoc\.net\/[^"]+)"[^>]*\btitle="([^"]+)"/i);
+    const m2 = block.match(/<a\b[^>]*\btitle="([^"]+)"[^>]*\bhref="(https?:\/\/hoathinhtrungquoc\.net\/[^"]+)"/i);
+    if (m1) {
+      href = m1[1];
+      name = m1[2];
+    } else if (m2) {
+      name = m2[1];
+      href = m2[2];
+    }
+    if (!href || !name) continue;
+    let slug;
+    try {
+      slug = new URL(href).pathname.replace(/^\/+|\/+$/g, '');
+    } catch {
+      continue;
+    }
+    if (!slug || slug.includes('/') || seen.has(slug)) continue;
+    seen.add(slug);
+    const origM = block.match(/class="[^"]*original_title[^"]*"[^>]*>([^<]+)</i);
+    const originalName = origM ? origM[1].trim() : name.trim();
+    items.push({ slug, name: name.trim(), originalName, year: null });
+  }
+  return items;
+}
+
+export function findHhtqNetEpisodeLinks(html, epNum, isMovie = false) {
+  const re = /href="(https?:\/\/hoathinhtrungquoc\.net\/watch-[^"]+\/tap-([^"/]+)-sv(\d+)\.html)"/gi;
+  const byServer = new Map();
+  let m;
+  while ((m = re.exec(String(html || '')))) {
+    const url = m[1];
+    const epPart = m[2].toLowerCase();
+    const server = parseInt(m[3], 10) || 1;
+    if (byServer.has(server)) continue;
+    if (isMovie) {
+      if (/^(?:full|movie|0*1)(?:[-_]|$)/.test(epPart)) {
+        byServer.set(server, {
+          url,
+          server,
+          epSlug: `tap-${epPart}`,
+          audio: server === 2 ? 'Thuyết Minh' : 'Vietsub',
+          epLabel: 'Full'
+        });
+      }
+      continue;
+    }
+    const numM = epPart.match(/^0*(\d+)$/);
+    if (numM && parseInt(numM[1], 10) === epNum) {
+      byServer.set(server, {
+        url,
+        server,
+        epSlug: `tap-${epPart}`,
+        audio: server === 2 ? 'Thuyết Minh' : 'Vietsub',
+        epLabel: `Tập ${epNum}`
+      });
+    }
+  }
+  return Array.from(byServer.values()).sort((a, b) => a.server - b.server);
+}
+
+export function extractHhtqNetMediaUrl(rawResponse) {
+  if (!rawResponse) return null;
+  let text = String(rawResponse);
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed?.data?.sources) text = String(parsed.data.sources);
+  } catch {
+    // fallback to raw text scan
+  }
+  const m = text.match(/https?(?::\\\/\\\/|:\/\/)[^"'\s<>]+?\.m3u8(?:[^"'\s<>]*)?/i);
+  return m ? m[0].replace(/\\\//g, '/') : null;
+}
+
+async function hoathinhtqStreams(info, season, episode, origin) {
+  const isSeries = info.mediaType === 'tv';
+  const headers = { 'User-Agent': UA, Referer: `${HHTQ_NET_ORIGIN}/` };
+  const cacheKey = `hhtqnet:${info.titles[0]}:${season}:${isSeries}`;
+  let cached = getCached(detailCache, cacheKey, DETAIL_TTL_MS);
+
+  if (!cached) {
+    const pages = await Promise.all(
+      info.titles.slice(0, 2).map((t) =>
+        fetchText(`${HHTQ_NET_ORIGIN}/?s=${encodeURIComponent(t)}`, headers, 7500)
+      )
+    );
+    const items = [];
+    for (const html of pages) {
+      if (html) items.push(...parseHhtqNetSearchResults(html));
+    }
+    const cands = rankCandidates(items, info.titles, null, season, isSeries);
+    if (!cands.length) return [];
+    const matched = cands[0];
+    const detailHtml = await fetchText(`${HHTQ_NET_ORIGIN}/${matched.slug}`, headers, 7500);
+    if (!detailHtml) return [];
+    cached = { matched, detailHtml };
+    setCached(detailCache, cacheKey, cached);
+  }
+
+  const { matched, detailHtml } = cached;
+  const epNum = isSeries ? parseInt(episode, 10) || 1 : 1;
+  const epLinks = findHhtqNetEpisodeLinks(detailHtml, epNum, !isSeries);
+  if (!epLinks.length) return [];
+
+  const resolved = await Promise.all(
+    epLinks.slice(0, 2).map(async (ep) => {
+      const watchHtml = await fetchText(ep.url, headers, 7500);
+      if (!watchHtml) return null;
+      const nonceM = watchHtml.match(/ajax_player\s*=\s*\{[^}]*"nonce"\s*:\s*"([^"]+)"/);
+      const postIdM = watchHtml.match(/"post_id"\s*:\s*(\d+)/);
+      const epSlugM = watchHtml.match(/"episode_slug"\s*:\s*"([^"]+)"/);
+      if (!nonceM || !postIdM) return null;
+      const epSlug = epSlugM ? epSlugM[1] : ep.epSlug;
+      const playerUrl =
+        `${HHTQ_NET_ORIGIN}/wp-content/themes/haunmovies/player.php` +
+        `?episode_slug=${encodeURIComponent(epSlug)}&server_id=${ep.server}&subsv_id=&post_id=${postIdM[1]}&nonce=${encodeURIComponent(nonceM[1])}&custom_var=`;
+      const playerRes = await fetchText(
+        playerUrl,
+        { 'User-Agent': UA, Referer: ep.url, 'X-Requested-With': 'XMLHttpRequest' },
+        7500
+      );
+      const rawUrl = extractHhtqNetMediaUrl(playerRes);
+      if (!rawUrl) return null;
+      const quality = /kvp\d+\.com/i.test(rawUrl) ? 'FHD' : 'HD';
+      return buildStremioStream({
+        origin,
+        provName: 'HHTQ.net',
+        referer: `${HHTQ_NET_ORIGIN}/`,
+        movieName: matched.name,
+        epLabel: ep.epLabel,
+        audio: ep.audio,
+        quality,
+        rawUrl
+      });
+    })
+  );
+
+  return resolved.filter(Boolean);
+}
+
+const HHHTQ_TEAM_ORIGIN = 'https://hhhtq.team';
+
+export function parseHhhtqTeamSearchResults(html) {
+  const src = String(html || '');
+  const listM = src.match(/<ul\b[^>]*\bid=["']searchList["'][^>]*>([\s\S]*?)<\/ul>/i);
+  if (!listM) return [];
+  const items = [];
+  const seen = new Set();
+  const liRe = /<li\b[\s\S]*?<\/li>/gi;
+  let lm;
+  while ((lm = liRe.exec(listM[1]))) {
+    const block = lm[0];
+    const idM = block.match(/href="\/phim\/(\d+)\/?"/i);
+    if (!idM) continue;
+    const slug = idM[1];
+    if (seen.has(slug)) continue;
+    const titleAttr = block.match(/href="\/phim\/\d+\/?"[^>]*title="([^"]+)"/i) || block.match(/title="([^"]+)"[^>]*href="\/phim\/\d+\/?"/i);
+    const h4M = block.match(/<h4[^>]*>([\s\S]*?)<\/h4>/i);
+    const rawName = (titleAttr ? titleAttr[1] : h4M ? h4M[1].replace(/<[^>]+>/g, '') : '').trim();
+    if (!rawName) continue;
+    const yearM = rawName.match(/\((\d{4})\)\s*$/);
+    const year = yearM ? parseInt(yearM[1], 10) : null;
+    const cleanName = rawName.replace(/\s*\(\d{4}\)\s*$/, '').trim();
+    const isMovieTag = /^\[movie\]/i.test(cleanName);
+    seen.add(slug);
+    items.push({ slug, name: cleanName, originalName: cleanName, year, isMovieTag });
+  }
+  return items;
+}
+
+export function findHhhtqTeamEpisodeLinks(html, epNum, isMovie = false) {
+  const ulRe = /<ul\b[^>]*class="[^"]*myui-content__list[^"]*"[^>]*>([\s\S]*?)<\/ul>/gi;
+  const out = [];
+  const seen = new Set();
+  let um;
+  while ((um = ulRe.exec(String(html || '')))) {
+    const aRe = /<a\b[^>]*href="(\/xem\/\d+-sv\d+-ep\d+\/?)"[^>]*>([\s\S]*?)<\/a>/gi;
+    let match = null;
+    let fallback = null;
+    let am;
+    while ((am = aRe.exec(um[1]))) {
+      const href = am[1];
+      const label = am[2].replace(/<[^>]+>/g, '').trim();
+      if (isMovie) {
+        if (/full|movie/i.test(label) || !fallback) {
+          if (/full|movie/i.test(label)) {
+            match = href;
+            break;
+          }
+          fallback = href;
+        }
+        continue;
+      }
+      const labelNum = parseEpNum(label);
+      if (labelNum === epNum) {
+        match = href;
+        break;
+      }
+      if (!fallback) {
+        const urlNumM = href.match(/-ep(\d+)\/?$/i);
+        if (urlNumM && parseInt(urlNumM[1], 10) === epNum && labelNum == null) {
+          fallback = href;
+        }
+      }
+    }
+    const chosen = match || fallback;
+    if (chosen && !seen.has(chosen)) {
+      seen.add(chosen);
+      out.push(chosen);
+    }
+  }
+  return out;
+}
+
+export function extractHhhtqPlayerUrl(html) {
+  const pm = String(html || '').match(/var\s+player_aaaa\s*=\s*(\{[^}]+\})/);
+  if (!pm) return null;
+  const um = pm[1].match(/"url"\s*:\s*"([^"]+)"/);
+  return um ? um[1].replace(/\\\//g, '/') : null;
+}
+
+export function extractArchiveOrgId(rawUrl) {
+  if (!rawUrl) return null;
+  try {
+    const u = new URL(rawUrl);
+    if (!/(?:^|\.)archive\.org$/i.test(u.hostname)) return null;
+    const m = u.pathname.match(/^\/(?:embed|details|download)\/([^/?#]+)/i);
+    return m ? decodeURIComponent(m[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function pickArchiveMp4(itemId, files) {
+  if (!itemId || !Array.isArray(files)) return null;
+  const mp4s = files.filter((f) => typeof f?.name === 'string' && /\.mp4$/i.test(f.name));
+  if (!mp4s.length) return null;
+  // Prefer original .mp4 over .ia.mp4 low-res derivative, then highest resolution/size
+  mp4s.sort((a, b) => {
+    const aDer = /\.ia\.mp4$/i.test(a.name) ? 1 : 0;
+    const bDer = /\.ia\.mp4$/i.test(b.name) ? 1 : 0;
+    if (aDer !== bDer) return aDer - bDer;
+    const ah = parseInt(a.height, 10) || 0;
+    const bh = parseInt(b.height, 10) || 0;
+    if (ah !== bh) return bh - ah;
+    return (parseInt(b.size, 10) || 0) - (parseInt(a.size, 10) || 0);
+  });
+  const best = mp4s[0];
+  const w = parseInt(best.width, 10) || 0;
+  const h = parseInt(best.height, 10) || 0;
+  const quality = w >= 3600 || h >= 2000 ? '4K' : w >= 1800 || h >= 1000 ? 'FHD' : 'HD';
+  const encodedPath = best.name
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  return {
+    url: `https://archive.org/download/${encodeURIComponent(itemId)}/${encodedPath}`,
+    quality
+  };
+}
+
+async function hhhtqTeamStreams(info, season, episode) {
+  const isSeries = info.mediaType === 'tv';
+  const headers = { 'User-Agent': UA, Referer: `${HHHTQ_TEAM_ORIGIN}/` };
+  const cacheKey = `hhhtqteam:${info.titles[0]}:${season}:${isSeries}`;
+  let cached = getCached(detailCache, cacheKey, DETAIL_TTL_MS);
+
+  if (!cached) {
+    const pages = await Promise.all(
+      info.titles.slice(0, 2).map((t) =>
+        fetchText(`${HHHTQ_TEAM_ORIGIN}/vod/search/?wd=${encodeURIComponent(t)}`, headers, 6500)
+      )
+    );
+    const items = [];
+    for (const html of pages) {
+      if (html) items.push(...parseHhhtqTeamSearchResults(html));
+    }
+    const filtered = isSeries ? items.filter((i) => !i.isMovieTag) : items;
+    const cands = rankCandidates(filtered, info.titles, info.year, season, isSeries);
+    if (!cands.length) return [];
+    const matched = cands[0];
+    const detailUrl = `${HHHTQ_TEAM_ORIGIN}/phim/${matched.slug}/`;
+    const detailHtml = await fetchText(detailUrl, headers, 6500);
+    if (!detailHtml) return [];
+    cached = { matched, detailUrl, detailHtml };
+    setCached(detailCache, cacheKey, cached);
+  }
+
+  const { matched, detailUrl, detailHtml } = cached;
+  const epNum = isSeries ? parseInt(episode, 10) || 1 : 1;
+  const epPaths = findHhhtqTeamEpisodeLinks(detailHtml, epNum, !isSeries);
+  if (!epPaths.length) return [];
+
+  const epLabel = isSeries ? `Tập ${epNum}` : 'Full';
+  const watchPages = await Promise.all(
+    epPaths.slice(0, 3).map((p) => fetchText(`${HHHTQ_TEAM_ORIGIN}${p}`, { 'User-Agent': UA, Referer: detailUrl }, 6500))
+  );
+
+  for (const wh of watchPages) {
+    const embedUrl = extractHhhtqPlayerUrl(wh);
+    if (!embedUrl) continue;
+    const archId = extractArchiveOrgId(embedUrl);
+    if (!archId) continue;
+    const meta = await fetchJson(`https://archive.org/metadata/${encodeURIComponent(archId)}`, { 'User-Agent': UA }, 6500);
+    const picked = pickArchiveMp4(archId, meta?.files);
+    if (picked) {
+      return [
+        {
+          name: `HHHTQ\n${picked.quality} · Vietsub`,
+          description: `${epLabel} • ${matched.name} (Archive MP4)\n🛡️ Sạch QC · Tự nối tập`,
+          url: picked.url,
+          behaviorHints: {
+            bingeGroup: makeBingeGroup('HHHTQ', 'Vietsub', picked.quality),
+            notWebReady: true
+          }
+        }
+      ];
+    }
+  }
+  return [];
+}
+
+export function canonicalStreamKey(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.pathname === '/clean.m3u8' && u.searchParams.has('url')) {
+      return `hls:${u.searchParams.get('url')}`;
+    }
+  } catch {
+    // ignore
+  }
+  return String(rawUrl || '');
+}
+
 export async function getStremioStreams(stremioType, rawId, origin, tmdbApiKey = '') {
   const parsed = parseStremioId(rawId);
   const info = await resolveMetadata(stremioType, parsed, tmdbApiKey);
@@ -912,6 +1256,8 @@ export async function getStremioStreams(stremioType, rawId, origin, tmdbApiKey =
   const results = await Promise.allSettled([
     yanhh3dStreams(info, parsed.season, parsed.episode, origin),
     kkphimStreams(info, parsed.season, parsed.episode, origin),
+    hoathinhtqStreams(info, parsed.season, parsed.episode, origin),
+    hhhtqTeamStreams(info, parsed.season, parsed.episode),
     phim4kStreams(info, parsed.season, parsed.episode, origin),
     nguoncStreams(info, parsed.season, parsed.episode, origin),
     vnstreamStreams(info, parsed.season, parsed.episode, origin)
@@ -922,8 +1268,10 @@ export async function getStremioStreams(stremioType, rawId, origin, tmdbApiKey =
   for (const r of results) {
     if (r.status !== 'fulfilled' || !Array.isArray(r.value)) continue;
     for (const s of r.value) {
-      if (!s?.url || seen.has(s.url)) continue;
-      seen.add(s.url);
+      if (!s?.url) continue;
+      const key = canonicalStreamKey(s.url);
+      if (seen.has(key)) continue;
+      seen.add(key);
       streams.push(s);
     }
   }

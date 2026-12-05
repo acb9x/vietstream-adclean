@@ -7,7 +7,20 @@ import {
   isAllowedTargetUrl
 } from '../src/cleaner.js';
 import worker, { extractYanMediaUrl, findMpegTsOffset } from '../src/index.js';
-import { findYanFallbackEpisodeLink, parseYanButtons, parseYanSearchResults } from '../src/providers.js';
+import {
+  canonicalStreamKey,
+  extractArchiveOrgId,
+  extractHhhtqPlayerUrl,
+  extractHhtqNetMediaUrl,
+  findHhhtqTeamEpisodeLinks,
+  findHhtqNetEpisodeLinks,
+  findYanFallbackEpisodeLink,
+  parseHhhtqTeamSearchResults,
+  parseHhtqNetSearchResults,
+  parseYanButtons,
+  parseYanSearchResults,
+  pickArchiveMp4
+} from '../src/providers.js';
 
 const WORKER_ORIGIN = 'https://vietstream-adclean.example.workers.dev';
 const MASTER_URL = 'https://s6.kkphimplayer6.com/20250527/FdiIoih4/index.m3u8';
@@ -399,7 +412,8 @@ test('YanHH3D parsers, all 3 player extractors, MPEG-TS offset detection, and si
   const epHtml = `
     <a class="btn3dsv" data-src="https://scontent-sin2-9-xx.streamrpt2.site/o2/v/t2/f2/m366/abc.m3u8">4K</a>
     <a class="btn3dsv" data-src="https://scontent-sin2-4-xx.streamrpt2.site/embed/def">1080+</a>
-    <a class="btn3dsv" data-src="https://www.dailymotion.com/embed/video/xyz">4K-</a>
+    <a class="btn3dsv" data-src="https://www.dailymotion.com/embed/video/k5Iapcjq8e1joGBNkfu">4K-</a>
+    <a class="btn3dsv" data-src="https://abysscdn.com/zqt6PxEYf">Link10</a>
   `;
   const btns = parseYanButtons(epHtml, 'https://yanhh3d.you/muc-than-ky/tap-111');
   assert.equal(btns.length, 2);
@@ -516,5 +530,80 @@ test('YanHH3D parsers, all 3 player extractors, MPEG-TS offset detection, and si
     url: 'https://yanhh3d.you/dau-la-dai-luc/tap-movie',
     label: 'Full'
   });
+});
+
+test('HoathinhTrungQuoc.net & HHHTQ.team parsers and canonical dedup work cleanly', () => {
+  // 1. HoathinhTrungQuoc.net search, episode matching & media extraction
+  const hhtqSearch = `
+    <div class="sidebar"><a href="https://hoathinhtrungquoc.net/phim-rac" title="Phim Rác"></a></div>
+    <article class="col-md-3"><a href="https://hoathinhtrungquoc.net/muc-than-ky" title="Mục Thần Ký"></a><p class="original_title">Tales of Herding Gods</p></article>
+  `;
+  const hhtqItems = parseHhtqNetSearchResults(hhtqSearch);
+  assert.equal(hhtqItems.length, 1);
+  assert.equal(hhtqItems[0].slug, 'muc-than-ky');
+  assert.equal(hhtqItems[0].originalName, 'Tales of Herding Gods');
+
+  const hhtqDetail = `
+    <a href="https://hoathinhtrungquoc.net/watch-muc-than-ky/tap-03-sv1.html">03</a>
+    <a href="https://hoathinhtrungquoc.net/watch-muc-than-ky/tap-3-sv2.html">3</a>
+    <a href="https://hoathinhtrungquoc.net/watch-muc-than-ky/tap-110-sv1.html">110</a>
+  `;
+  const ep3Links = findHhtqNetEpisodeLinks(hhtqDetail, 3, false);
+  assert.equal(ep3Links.length, 2);
+  assert.equal(ep3Links[0].server, 1);
+  assert.equal(ep3Links[0].audio, 'Vietsub');
+  assert.equal(ep3Links[1].server, 2);
+  assert.equal(ep3Links[1].audio, 'Thuyết Minh');
+
+  const playerJson = JSON.stringify({
+    data: {
+      status: true,
+      sources: 'playerInstance.setup({ sources: [{"file":"https:\\/\\/a.kvp726.com\\/20261122\\/hxZHrS72\\/index.m3u8","type":"hls"}] });'
+    }
+  });
+  assert.equal(extractHhtqNetMediaUrl(playerJson), 'https://a.kvp726.com/20261122/hxZHrS72/index.m3u8');
+
+  // 2. HHHTQ.team search (ignores sidebar outside #searchList), episode text matching & Archive.org picker
+  const teamSearch = `
+    <ul class="myui-vodlist__media clearfix" id="searchList">
+      <li><a href="/phim/203/" title="Tiên Nghịch"></a><h4 class="title"><a href="/phim/203/">Tiên Nghịch (2023)</a></h4></li>
+    </ul>
+    <div class="sidebar"><a href="/phim/145/" title="Thiên Quan Tứ Phúc"></a></div>
+  `;
+  const teamItems = parseHhhtqTeamSearchResults(teamSearch);
+  assert.equal(teamItems.length, 1);
+  assert.equal(teamItems[0].slug, '203');
+  assert.equal(teamItems[0].name, 'Tiên Nghịch');
+
+  const teamDetail = `
+    <ul class="myui-content__list">
+      <li><a href="/xem/164-sv1-ep220/">Tập 218</a></li>
+      <li><a href="/xem/164-sv1-ep221/">Tập 219</a></li>
+    </ul>
+    <ul class="myui-content__list">
+      <li><a href="/xem/164-sv2-ep221/">Tập 219</a></li>
+    </ul>
+  `;
+  const teamEps = findHhhtqTeamEpisodeLinks(teamDetail, 219, false);
+  assert.deepEqual(teamEps, ['/xem/164-sv1-ep221/', '/xem/164-sv2-ep221/']);
+
+  const playerHtml = `<script>var player_aaaa={"flag":"play","url":"https:\\/\\/archive.org\\/embed\\/tn-169.mp4-muxed-muxed","from":"iframe"}</script>`;
+  const pUrl = extractHhhtqPlayerUrl(playerHtml);
+  assert.equal(pUrl, 'https://archive.org/embed/tn-169.mp4-muxed-muxed');
+  assert.equal(extractArchiveOrgId(pUrl), 'tn-169.mp4-muxed-muxed');
+
+  const bestMp4 = pickArchiveMp4('tn-169.mp4-muxed-muxed', [
+    { name: 'tn-169.mp4-muxed-muxed.ia.mp4', width: '854', height: '480', size: '120000000' },
+    { name: 'tn-169.mp4-muxed-muxed.mp4', width: '1920', height: '816', size: '982199814' }
+  ]);
+  assert.deepEqual(bestMp4, {
+    url: 'https://archive.org/download/tn-169.mp4-muxed-muxed/tn-169.mp4-muxed-muxed.mp4',
+    quality: 'FHD'
+  });
+
+  // 3. Canonical stream deduplication merges identical upstream URLs regardless of proxy referer
+  const k1 = canonicalStreamKey(`${WORKER_ORIGIN}/clean.m3u8?url=${encodeURIComponent(MASTER_URL)}&ref=${encodeURIComponent('https://kkphim2.com/')}`);
+  const k2 = canonicalStreamKey(`${WORKER_ORIGIN}/clean.m3u8?url=${encodeURIComponent(MASTER_URL)}&ref=${encodeURIComponent('https://hoathinhtrungquoc.net/')}`);
+  assert.equal(k1, k2);
 });
 
