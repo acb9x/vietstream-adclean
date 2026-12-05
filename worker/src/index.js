@@ -3,13 +3,258 @@ import {
   findFirstConvertvSample,
   isAllowedTargetUrl
 } from './cleaner.js';
-import { buildManifest, getStremioStreams } from './providers.js';
+import { buildManifest, getStremioStreams, isYanPlayerHost } from './providers.js';
 
 const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const MAX_PLAYLIST_BYTES = 2 * 1024 * 1024;
 const KV_TTL_SECONDS = 24 * 60 * 60; // 24 hours auto-expiry
 const CLEAN_CACHE_TTL_SECONDS = 10 * 60; // 10 minutes cache for /clean.m3u8
+const YAN_CACHE_TTL_SECONDS = 5 * 60; // 5 minutes cache for /yan.m3u8
+
+export function extractYanMediaUrl(html, playerUrl) {
+  const text = String(html || '');
+  if (text.trimStart().startsWith('#EXTM3U')) return playerUrl;
+
+  // Type 3 (o2 4K/1080): <div id="player" data-stream="https://.../stream">
+  const ds = text.match(/\bdata-stream="([^"]+)"/i);
+  if (ds) {
+    try {
+      return new URL(ds[1], playerUrl).href;
+    } catch {
+      return ds[1];
+    }
+  }
+
+  // Type 2 (/embed/<uuid> 1080+): `https://.../file/<uuid>/master.m3u8?storage=${storage}`
+  const tpl = text.match(/`([^`]+\/file\/[^`]+\/master\.m3u8[^`]*)`/i);
+  if (tpl) {
+    return tpl[1].replace(/\$\{storage\}/g, 'drive');
+  }
+
+  // Type 1 (o1 1080-): var cccc = "https://.../stream/m3u8/<uuid>.m3u8"
+  const direct = text.match(/["'](https?:\/\/[^"'\s${}]+\.m3u8(?:\?[^"'\s${}]*)?)["']/i);
+  if (direct) return direct[1];
+
+  return null;
+}
+
+export function findMpegTsOffset(bytes) {
+  if (!bytes || bytes.length < 377) return 0;
+  for (let i = 0; i <= bytes.length - 377; i++) {
+    if (bytes[i] === 0x47 && bytes[i + 188] === 0x47 && bytes[i + 376] === 0x47) {
+      return i;
+    }
+  }
+  return 0;
+}
+
+async function signSegUrl(segUrl, off, env) {
+  const secret = String(env?.TMDB_API_KEY || 'vietstream-yan-sig');
+  return sha256Hex(`${secret}|${off}|${segUrl}`, 20);
+}
+
+async function probeYanSegmentOffset(segUrl, referer) {
+  const headers = { 'User-Agent': DEFAULT_UA, Range: 'bytes=0-4095' };
+  if (referer) headers.Referer = referer;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const res = await fetch(segUrl, { method: 'GET', headers, redirect: 'follow', signal: controller.signal });
+    if (!res.ok && res.status !== 206) return 0;
+    const buf = new Uint8Array(await res.arrayBuffer());
+    return findMpegTsOffset(buf);
+  } catch {
+    return 0;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function handleYanPlaylist(reqUrl, env) {
+  const srcUrl = reqUrl.searchParams.get('src') || '';
+  const referer = reqUrl.searchParams.get('ref') || 'https://yanhh3d.you/';
+  if (!isAllowedTargetUrl(srcUrl) || !isYanPlayerHost(srcUrl)) {
+    return new Response('Invalid YanHH3D player URL', { status: 400, headers: corsHeaders() });
+  }
+
+  let kvKey = null;
+  if (env?.PLAYLIST_CACHE) {
+    kvKey = `y:${await sha256Hex(`${reqUrl.origin}|${srcUrl}`, 24)}`;
+    const cached = await env.PLAYLIST_CACHE.get(kvKey);
+    if (cached) {
+      return new Response(cached, {
+        status: 200,
+        headers: corsHeaders({
+          'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+          'Cache-Control': 'public, max-age=180',
+          'X-Content-Type-Options': 'nosniff',
+          'X-AdClean-Cache': 'HIT'
+        })
+      });
+    }
+  }
+
+  const pHeaders = { 'User-Agent': DEFAULT_UA, Accept: 'text/html,*/*' };
+  if (referer && isAllowedTargetUrl(referer)) pHeaders.Referer = referer;
+
+  const pRes = await fetch(srcUrl, { method: 'GET', headers: pHeaders, redirect: 'follow' });
+  if (!pRes.ok) {
+    return new Response(`YanHH3D player returned HTTP ${pRes.status}`, { status: 502, headers: corsHeaders() });
+  }
+  const pText = await pRes.text();
+  const effectivePlayerUrl = pRes.url || srcUrl;
+  const mediaUrl = extractYanMediaUrl(pText, effectivePlayerUrl);
+  if (!mediaUrl || !isAllowedTargetUrl(mediaUrl)) {
+    return new Response('Could not extract YanHH3D HLS stream', { status: 502, headers: corsHeaders() });
+  }
+
+  let mediaText = pText;
+  let effectiveMediaUrl = mediaUrl;
+  if (!pText.trimStart().startsWith('#EXTM3U')) {
+    const mHeaders = { 'User-Agent': DEFAULT_UA, Accept: '*/*', Referer: `${new URL(effectivePlayerUrl).origin}/` };
+    const mRes = await fetch(mediaUrl, { method: 'GET', headers: mHeaders, redirect: 'follow' });
+    if (!mRes.ok) {
+      return new Response(`YanHH3D playlist returned HTTP ${mRes.status}`, { status: 502, headers: corsHeaders() });
+    }
+    mediaText = await mRes.text();
+    effectiveMediaUrl = mRes.url || mediaUrl;
+  }
+
+  if (!mediaText.trimStart().startsWith('#EXTM3U')) {
+    return new Response('YanHH3D upstream is not #EXTM3U', { status: 415, headers: corsHeaders() });
+  }
+
+  const lines = mediaText.split(/\r?\n/);
+  const mediaOriginRef = `${new URL(effectiveMediaUrl).origin}/`;
+  let firstSegAbs = null;
+  for (const raw of lines) {
+    const ln = raw.trim();
+    if (ln && !ln.startsWith('#')) {
+      try {
+        firstSegAbs = new URL(ln, effectiveMediaUrl).href;
+      } catch {
+        firstSegAbs = ln;
+      }
+      break;
+    }
+  }
+
+  const tsOffset = firstSegAbs ? await probeYanSegmentOffset(firstSegAbs, mediaOriginRef) : 0;
+
+  const outLines = [];
+  for (const raw of lines) {
+    const ln = raw.trim();
+    if (!ln) continue;
+    if (ln.startsWith('#')) {
+      outLines.push(ln);
+    } else {
+      let absSeg = ln;
+      try {
+        absSeg = new URL(ln, effectiveMediaUrl).href;
+      } catch {
+        // keep
+      }
+      if (tsOffset > 0 || /\.png(?:[?#]|$)/i.test(absSeg)) {
+        const sig = await signSegUrl(absSeg, tsOffset, env);
+        outLines.push(
+          `${reqUrl.origin}/seg.ts?u=${encodeURIComponent(absSeg)}&off=${tsOffset}&sig=${sig}&f=.ts`
+        );
+      } else {
+        outLines.push(absSeg);
+      }
+    }
+  }
+
+  const finalBody = outLines.join('\n') + '\n';
+  if (env?.PLAYLIST_CACHE && kvKey) {
+    await env.PLAYLIST_CACHE.put(kvKey, finalBody, { expirationTtl: YAN_CACHE_TTL_SECONDS });
+  }
+
+  return new Response(finalBody, {
+    status: 200,
+    headers: corsHeaders({
+      'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+      'Cache-Control': 'public, max-age=180',
+      'X-Content-Type-Options': 'nosniff',
+      'X-AdClean-Cache': 'MISS',
+      'X-Yan-Ts-Offset': String(tsOffset)
+    })
+  });
+}
+
+async function handleYanSegment(request, reqUrl, env) {
+  const segUrl = reqUrl.searchParams.get('u') || '';
+  const off = Math.max(0, Math.min(8192, parseInt(reqUrl.searchParams.get('off') || '0', 10) || 0));
+  const sig = reqUrl.searchParams.get('sig') || '';
+
+  if (!isAllowedTargetUrl(segUrl)) {
+    return new Response('Invalid segment URL', { status: 400, headers: corsHeaders() });
+  }
+  const expectedSig = await signSegUrl(segUrl, off, env);
+  if (!sig || sig !== expectedSig) {
+    return new Response('Forbidden', { status: 403, headers: corsHeaders() });
+  }
+
+  const upstreamHeaders = { 'User-Agent': DEFAULT_UA, Accept: '*/*' };
+  if (off > 0) upstreamHeaders.Range = `bytes=${off}-`;
+
+  const res = await fetch(segUrl, {
+    method: request.method === 'HEAD' ? 'HEAD' : 'GET',
+    headers: upstreamHeaders,
+    redirect: 'follow'
+  });
+
+  if (!res.ok && res.status !== 206) {
+    return new Response(`Segment upstream HTTP ${res.status}`, { status: 502, headers: corsHeaders() });
+  }
+
+  const respHeaders = corsHeaders({
+    'Content-Type': 'video/mp2t',
+    'Cache-Control': 'public, max-age=3600',
+    'X-Content-Type-Options': 'nosniff'
+  });
+
+  const cl = res.headers.get('content-length');
+  if (res.status === 206 || off === 0) {
+    if (cl) respHeaders['Content-Length'] = cl;
+    return new Response(request.method === 'HEAD' ? null : res.body, {
+      status: 200,
+      headers: respHeaders
+    });
+  }
+
+  // Upstream ignored Range and returned 200 OK: strip leading fake-PNG bytes via TransformStream
+  if (cl) {
+    const rem = Math.max(0, Number(cl) - off);
+    respHeaders['Content-Length'] = String(rem);
+  }
+  if (request.method === 'HEAD') {
+    return new Response(null, { status: 200, headers: respHeaders });
+  }
+
+  let skipped = 0;
+  const stripper = new TransformStream({
+    transform(chunk, controller) {
+      if (skipped >= off) {
+        controller.enqueue(chunk);
+        return;
+      }
+      const need = off - skipped;
+      if (chunk.byteLength <= need) {
+        skipped += chunk.byteLength;
+        return;
+      }
+      skipped = off;
+      controller.enqueue(chunk.subarray(need));
+    }
+  });
+
+  return new Response(res.body.pipeThrough(stripper), {
+    status: 200,
+    headers: respHeaders
+  });
+}
 
 function corsHeaders(extra = {}) {
   return {
@@ -303,6 +548,14 @@ export default {
     const storedMatch = reqUrl.pathname.match(/^\/p\/([a-f0-9]{16,32})\.m3u8$/);
     if (storedMatch && (request.method === 'GET' || request.method === 'HEAD')) {
       return handleServeStored(storedMatch[1], env);
+    }
+
+    if (reqUrl.pathname === '/yan.m3u8') {
+      return handleYanPlaylist(reqUrl, env);
+    }
+
+    if (reqUrl.pathname === '/seg.ts') {
+      return handleYanSegment(request, reqUrl, env);
     }
 
     if (reqUrl.pathname !== '/clean.m3u8') {

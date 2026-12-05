@@ -34,10 +34,10 @@ function base64DecodeUtf8(b64) {
 export function buildManifest() {
   return {
     id: 'org.acb9x.vietstream.adclean',
-    version: '1.4.0',
+    version: '1.5.0',
     name: 'Phim Việt',
     description:
-      'Nguồn phim Việt 100% Cloud cho cả PC, Điện thoại & Google TV (KKphim, Phim4K, NguonC, VnStream) — lọc sạch quảng cáo i999.ai và tự nối tập liên tiếp.',
+      'Nguồn phim Việt 100% Cloud cho cả PC, Điện thoại & Google TV (YanHH3D 4K, KKphim, Phim4K, NguonC, VnStream) — lọc sạch quảng cáo và tự nối tập liên tiếp.',
     logo: 'https://raw.githubusercontent.com/acb9x/vietstream-adclean/main/nuvio-plugin/logo.svg',
     resources: ['stream'],
     types: ['movie', 'series'],
@@ -675,12 +675,242 @@ async function vnstreamStreams(info, season, episode, origin) {
   return out;
 }
 
+const YAN_ROOTS = ['https://yanhh3d.you', 'https://yanhh3d.im'];
+const YAN_PLAYER_HOST_RE = /(?:^|\.)(?:streamrpt2\.site|streamrpt1\.site|streamrpt\.xyz|rptcdn\.site)$/i;
+
+export function isYanPlayerHost(rawUrl) {
+  try {
+    return YAN_PLAYER_HOST_RE.test(new URL(rawUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function parseYanSearchResults(html, baseRoot) {
+  const items = [];
+  const seen = new Set();
+  const re = /<a\b[^>]*\btitle="([^"]+)"[^>]*\bhref="([^"]+)"[^>]*>|<a\b[^>]*\bhref="([^"]+)"[^>]*\btitle="([^"]+)"[^>]*>/gi;
+  let m;
+  while ((m = re.exec(String(html || '')))) {
+    const title = (m[1] || m[4] || '').trim();
+    const rawHref = (m[2] || m[3] || '').trim();
+    if (!title || !rawHref) continue;
+    let abs;
+    try {
+      abs = new URL(rawHref, baseRoot).href;
+    } catch {
+      continue;
+    }
+    const slug = new URL(abs).pathname.replace(/^\/+|\/+$/g, '');
+    if (!slug || slug.includes('/') || seen.has(slug)) continue;
+    seen.add(slug);
+    items.push({ slug, name: title, originalName: title, year: null, root: new URL(abs).origin });
+  }
+  return items;
+}
+
+export function parseYanButtons(html, baseUrl) {
+  const out = [];
+  const seen = new Set();
+  const re = /<a\b(?=[^>]*\bbtn3dsv\b)[^>]*>([\s\S]*?)<\/a>/gi;
+  let m;
+  while ((m = re.exec(String(html || '')))) {
+    const tag = m[0];
+    const srcM = tag.match(/\bdata-src="([^"]+)"/i);
+    if (!srcM) continue;
+    let abs;
+    try {
+      abs = new URL(srcM[1], baseUrl).href;
+    } catch {
+      continue;
+    }
+    if (!isYanPlayerHost(abs)) continue;
+    if (!/\.m3u8(?:[?#]|$)|\/embed\//i.test(abs)) continue;
+    if (seen.has(abs)) continue;
+    seen.add(abs);
+    const label = m[1].replace(/<[^>]+>/g, '').trim() || '1080p';
+    out.push({ url: abs, label });
+  }
+  return out;
+}
+
+function yanButtonRank(btn) {
+  const l = String(btn.label || '').toUpperCase();
+  if (l === '4K') return 100;
+  if (l.startsWith('4K')) return 95;
+  if (l === '1080') return 80;
+  if (l === '1080-') return 75;
+  if (l === '1080+') return 70;
+  if (l.includes('1080')) return 65;
+  return 40;
+}
+
+function yanButtonQuality(label) {
+  const l = String(label || '').toUpperCase();
+  if (l.includes('4K')) return '4K';
+  if (l.includes('1080')) return 'FHD';
+  return 'HD';
+}
+
+export function findYanFallbackEpisodeLink(html, slug, epNum, isVietsub, isMovie = false) {
+  const escapedSlug = String(slug || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (!escapedSlug) return null;
+  const prefix = isVietsub ? `/sever2/${escapedSlug}/` : `/${escapedSlug}/`;
+  const re = new RegExp(`href="(https?://[^"]+${escapedSlug}/tap-[^"#?]+|${isVietsub ? '/sever2' : ''}/${escapedSlug}/tap-[^"#?]+)"`, 'gi');
+  const seen = new Set();
+  let rangeMatch = null;
+  let movieMatch = null;
+  let m;
+  while ((m = re.exec(String(html || '')))) {
+    const raw = m[1];
+    let pathname;
+    try {
+      pathname = new URL(raw, 'https://yanhh3d.you').pathname;
+    } catch {
+      continue;
+    }
+    if (!pathname.toLowerCase().startsWith(prefix.toLowerCase())) continue;
+    if (seen.has(pathname)) continue;
+    seen.add(pathname);
+
+    const tail = pathname.slice(prefix.length).replace(/\/+$/, '').toLowerCase();
+    if (isMovie) {
+      if (/^tap-(?:full|movie)(?:[-_]|$)/.test(tail)) {
+        return { url: raw, label: 'Full' };
+      }
+      if (/^tap-0*1(?:-(?:end|full))?$/.test(tail) && !movieMatch) {
+        movieMatch = { url: raw, label: 'Full' };
+      }
+      continue;
+    }
+    const exactM = tail.match(/^tap-0*(\d+)(?:-(?:end|full|v\d+))?$/);
+    if (exactM && parseInt(exactM[1], 10) === epNum) {
+      return { url: raw, label: `Tập ${epNum}` };
+    }
+    const rangeM = tail.match(/^tap-0*(\d+)-0*(\d+)(?:-(?:end|full))?$/);
+    if (rangeM) {
+      const start = parseInt(rangeM[1], 10);
+      const end = parseInt(rangeM[2], 10);
+      if (epNum >= start && epNum <= end && !rangeMatch) {
+        rangeMatch = { url: raw, label: `Tập ${start}-${end}` };
+      }
+    }
+  }
+  return movieMatch || rangeMatch || null;
+}
+
+async function yanhh3dStreams(info, season, episode, origin) {
+  const isSeries = info.mediaType === 'tv';
+  const cacheKey = `yanhh3d:${info.titles[0]}:${season}:${isSeries}`;
+  let matched = getCached(detailCache, cacheKey, DETAIL_TTL_MS);
+
+  if (!matched) {
+    let found = null;
+    for (const root of YAN_ROOTS) {
+      const headers = {
+        'User-Agent': UA,
+        Referer: `${root}/`,
+        'X-Requested-With': 'XMLHttpRequest'
+      };
+      const results = await Promise.all(
+        info.titles.slice(0, 2).map((t) =>
+          fetchJson(
+            `${root}/ajax/search/suggest?ajaxSearch=1&keysearch=${encodeURIComponent(t)}`,
+            headers,
+            5500
+          )
+        )
+      );
+      const items = [];
+      for (const r of results) {
+        if (r?.data) items.push(...parseYanSearchResults(r.data, root));
+      }
+      if (!items.length) continue;
+      const cands = rankCandidates(items, info.titles, null, season, isSeries);
+      if (cands.length) {
+        found = cands[0];
+        break;
+      }
+    }
+    if (!found) return [];
+    matched = found;
+    setCached(detailCache, cacheKey, matched);
+  }
+
+  const root = matched.root || YAN_ROOTS[0];
+  const epNum = isSeries ? parseInt(episode, 10) || 1 : 1;
+  const editionSpecs = [
+    { audio: 'Thuyết Minh', isVietsub: false, path: `/${matched.slug}/tap-${epNum}` },
+    { audio: 'Vietsub', isVietsub: true, path: `/sever2/${matched.slug}/tap-${epNum}` }
+  ];
+
+  const pages = await Promise.all(
+    editionSpecs.map(async (ed) => {
+      const epUrl = `${root}${ed.path}`;
+      const html = await fetchText(epUrl, { 'User-Agent': UA, Referer: `${root}/` }, 6000);
+      if (!html) return { ...ed, epUrl, html: '', epLabel: isSeries ? `Tập ${epNum}` : 'Full', btns: [] };
+      const btns = parseYanButtons(html, epUrl).sort((a, b) => yanButtonRank(b) - yanButtonRank(a));
+      return { ...ed, epUrl, html, epLabel: isSeries ? `Tập ${epNum}` : 'Full', btns };
+    })
+  );
+
+  // Fallback for grouped compilation episodes (e.g. /tap-1-5, /tap-6-10, /tap-01-05, /tap-1-10) or /tap-movie
+  const missing = pages.filter((p) => !p.btns.length);
+  if (missing.length) {
+    let listHtml = pages.find((p) => p.html)?.html || '';
+    if (!listHtml) {
+      listHtml = (await fetchText(`${root}/${matched.slug}`, { 'User-Agent': UA, Referer: `${root}/` }, 5500)) || '';
+    }
+    if (listHtml) {
+      await Promise.all(
+        missing.map(async (page) => {
+          const fb = findYanFallbackEpisodeLink(listHtml, matched.slug, epNum, page.isVietsub, !isSeries);
+          if (!fb) return;
+          const fbUrl = new URL(fb.url, root).href;
+          if (fbUrl === page.epUrl) return;
+          const fbHtml = await fetchText(fbUrl, { 'User-Agent': UA, Referer: `${root}/` }, 6000);
+          if (!fbHtml) return;
+          const btns = parseYanButtons(fbHtml, fbUrl).sort((a, b) => yanButtonRank(b) - yanButtonRank(a));
+          if (btns.length) {
+            page.epUrl = fbUrl;
+            page.epLabel = fb.label;
+            page.btns = btns;
+          }
+        })
+      );
+    }
+  }
+
+  const out = [];
+  for (const page of pages) {
+    // Keep top 1 per quality tier (4K, FHD) per audio edition so stream list stays crisp
+    const pickedTiers = new Set();
+    for (const btn of page.btns) {
+      const q = yanButtonQuality(btn.label);
+      if (pickedTiers.has(q)) continue;
+      pickedTiers.add(q);
+      const playUrl = `${origin}/yan.m3u8?src=${encodeURIComponent(btn.url)}&ref=${encodeURIComponent(page.epUrl)}`;
+      out.push({
+        name: `YanHH3D\n${q} · ${page.audio}`,
+        description: `${page.epLabel} • ${matched.name} (${btn.label})\n🛡️ Sạch QC · Tự nối tập`,
+        url: playUrl,
+        behaviorHints: {
+          bingeGroup: makeBingeGroup('YanHH3D', page.audio, q),
+          notWebReady: true
+        }
+      });
+    }
+  }
+  return out;
+}
+
 export async function getStremioStreams(stremioType, rawId, origin, tmdbApiKey = '') {
   const parsed = parseStremioId(rawId);
   const info = await resolveMetadata(stremioType, parsed, tmdbApiKey);
   if (!info?.titles?.length) return [];
 
   const results = await Promise.allSettled([
+    yanhh3dStreams(info, parsed.season, parsed.episode, origin),
     kkphimStreams(info, parsed.season, parsed.episode, origin),
     phim4kStreams(info, parsed.season, parsed.episode, origin),
     nguoncStreams(info, parsed.season, parsed.episode, origin),

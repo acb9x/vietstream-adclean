@@ -6,7 +6,8 @@ import {
   findFirstConvertvSample,
   isAllowedTargetUrl
 } from '../src/cleaner.js';
-import worker from '../src/index.js';
+import worker, { extractYanMediaUrl, findMpegTsOffset } from '../src/index.js';
+import { findYanFallbackEpisodeLink, parseYanButtons, parseYanSearchResults } from '../src/providers.js';
 
 const WORKER_ORIGIN = 'https://vietstream-adclean.example.workers.dev';
 const MASTER_URL = 'https://s6.kkphimplayer6.com/20250527/FdiIoih4/index.m3u8';
@@ -384,5 +385,136 @@ test('Worker exposes Stremio /manifest.json and retries/falls back cleanly on /c
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test('YanHH3D parsers, all 3 player extractors, MPEG-TS offset detection, and signed /seg.ts work cleanly', async () => {
+  // 1. Search parser
+  const searchHtml = `<ul class="limit-search"><li><a title="Mục Thần Ký" href="https://yanhh3d.you/muc-than-ky"></a></li></ul>`;
+  const parsed = parseYanSearchResults(searchHtml, 'https://yanhh3d.you');
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].slug, 'muc-than-ky');
+  assert.equal(parsed[0].name, 'Mục Thần Ký');
+
+  // 2. Button parser keeps streamrpt2 4K/1080/embed, filters out dailymotion/abysscdn
+  const epHtml = `
+    <a class="btn3dsv" data-src="https://scontent-sin2-9-xx.streamrpt2.site/o2/v/t2/f2/m366/abc.m3u8">4K</a>
+    <a class="btn3dsv" data-src="https://scontent-sin2-4-xx.streamrpt2.site/embed/def">1080+</a>
+    <a class="btn3dsv" data-src="https://www.dailymotion.com/embed/video/xyz">4K-</a>
+  `;
+  const btns = parseYanButtons(epHtml, 'https://yanhh3d.you/muc-than-ky/tap-111');
+  assert.equal(btns.length, 2);
+  assert.equal(btns[0].label, '4K');
+  assert.equal(btns[1].label, '1080+');
+
+  // 3. All 3 player HTML extractors
+  assert.equal(
+    extractYanMediaUrl(
+      '<div id="player" data-stream="https://scontent-sin2-9-xx.streamrpt2.site/o2/v/t2/f2/m366/abc.m3u8/stream"></div>',
+      'https://scontent-sin2-9-xx.streamrpt2.site/o2/v/t2/f2/m366/abc.m3u8'
+    ),
+    'https://scontent-sin2-9-xx.streamrpt2.site/o2/v/t2/f2/m366/abc.m3u8/stream'
+  );
+  assert.equal(
+    extractYanMediaUrl(
+      'const m3u8Url = `https://scontent-sin2-4-xx.streamrpt2.site/file/def/master.m3u8?storage=${storage}`;',
+      'https://scontent-sin2-4-xx.streamrpt2.site/embed/def'
+    ),
+    'https://scontent-sin2-4-xx.streamrpt2.site/file/def/master.m3u8?storage=drive'
+  );
+  assert.equal(
+    extractYanMediaUrl(
+      'var cccc = "https://scontent-sin2-3-xx.streamrpt2.site/stream/m3u8/xyz.m3u8"',
+      'https://scontent-sin2-3-xx.streamrpt2.site/o1/v/t2/f2/m366/xyz.m3u8'
+    ),
+    'https://scontent-sin2-3-xx.streamrpt2.site/stream/m3u8/xyz.m3u8'
+  );
+
+  // 4. Fake PNG header + MPEG-TS sync offset detection
+  const fakePngTs = new Uint8Array(900);
+  fakePngTs[0] = 0x89;
+  fakePngTs[1] = 0x50;
+  fakePngTs[271] = 0x47;
+  fakePngTs[271 + 188] = 0x47;
+  fakePngTs[271 + 376] = 0x47;
+  assert.equal(findMpegTsOffset(fakePngTs), 271);
+
+  // 5. End-to-end /yan.m3u8 -> signed /seg.ts (and 403 on bad signature)
+  const origFetch = globalThis.fetch;
+  const env = { TMDB_API_KEY: 'unit-test-secret' };
+  try {
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith('/abc.m3u8')) {
+        return new Response('<div id="player" data-stream="https://scontent-sin2-9-xx.streamrpt2.site/o2/abc.m3u8/stream"></div>', { status: 200 });
+      }
+      if (u.endsWith('/stream')) {
+        return new Response('#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6.0,\nhttps://m.defifa.com/file/1/seg-1.png\n#EXT-X-ENDLIST\n', { status: 200 });
+      }
+      if (u.includes('m.defifa.com')) {
+        const range = init?.headers?.Range || '';
+        if (range === 'bytes=0-4095') return new Response(fakePngTs, { status: 206 });
+        if (range === 'bytes=271-') {
+          const slice = fakePngTs.subarray(271);
+          return new Response(slice, { status: 206, headers: { 'Content-Length': String(slice.byteLength) } });
+        }
+        return new Response(fakePngTs, { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const plRes = await worker.fetch(
+      new Request(`${WORKER_ORIGIN}/yan.m3u8?src=${encodeURIComponent('https://scontent-sin2-9-xx.streamrpt2.site/o2/abc.m3u8')}`),
+      env
+    );
+    assert.equal(plRes.status, 200);
+    assert.equal(plRes.headers.get('X-Yan-Ts-Offset'), '271');
+    const plBody = await plRes.text();
+    const segLine = plBody.split('\n').find((l) => l.startsWith(`${WORKER_ORIGIN}/seg.ts?`));
+    assert.ok(segLine && segLine.endsWith('&f=.ts'));
+
+    // Valid signed segment returns clean video/mp2t starting at 0x47
+    const segRes = await worker.fetch(new Request(segLine), env);
+    assert.equal(segRes.status, 200);
+    assert.equal(segRes.headers.get('Content-Type'), 'video/mp2t');
+    const segBytes = new Uint8Array(await segRes.arrayBuffer());
+    assert.equal(segBytes[0], 0x47);
+    assert.equal(segBytes.byteLength, 900 - 271);
+
+    // Tampered signature rejected with 403
+    const badSegRes = await worker.fetch(new Request(segLine.replace(/sig=[a-f0-9]+/, 'sig=00000000000000000000')), env);
+    assert.equal(badSegRes.status, 403);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 6. Grouped compilation episode fallback (tap-6-10, tap-01-05, tap-1-10, tap-movie)
+  const listHtml = `
+    <a href="https://yanhh3d.you/tien-nghich/tap-1-5">1-5</a>
+    <a href="https://yanhh3d.you/tien-nghich/tap-6-10">6-10</a>
+    <a href="https://yanhh3d.you/sever2/tien-nghich/tap-10">10</a>
+    <a href="https://yanhh3d.you/dau-la-dai-luc/tap-01-05">01-05</a>
+    <a href="https://yanhh3d.you/gia-thien/tap-1-10">1-10</a>
+    <a href="https://yanhh3d.you/dau-la-dai-luc/tap-movie">Movie</a>
+  `;
+  assert.deepEqual(findYanFallbackEpisodeLink(listHtml, 'tien-nghich', 10, false, false), {
+    url: 'https://yanhh3d.you/tien-nghich/tap-6-10',
+    label: 'Tập 6-10'
+  });
+  assert.deepEqual(findYanFallbackEpisodeLink(listHtml, 'tien-nghich', 10, true, false), {
+    url: 'https://yanhh3d.you/sever2/tien-nghich/tap-10',
+    label: 'Tập 10'
+  });
+  assert.deepEqual(findYanFallbackEpisodeLink(listHtml, 'dau-la-dai-luc', 3, false, false), {
+    url: 'https://yanhh3d.you/dau-la-dai-luc/tap-01-05',
+    label: 'Tập 1-5'
+  });
+  assert.deepEqual(findYanFallbackEpisodeLink(listHtml, 'gia-thien', 10, false, false), {
+    url: 'https://yanhh3d.you/gia-thien/tap-1-10',
+    label: 'Tập 1-10'
+  });
+  assert.deepEqual(findYanFallbackEpisodeLink(listHtml, 'dau-la-dai-luc', 1, false, true), {
+    url: 'https://yanhh3d.you/dau-la-dai-luc/tap-movie',
+    label: 'Full'
+  });
 });
 
