@@ -682,3 +682,62 @@ test('v1.7.0 multi-season TMDB/IMDb matching, stripSeasonSuffix, and Kitsu ID pa
   assert.ok(scoreItem(sgS3, squidInfo, 3, true) >= 250);
 });
 
+test('v1.7.0 /clean.m3u8 auto-unwraps variable-size fake-PNG MPEG-TS segments via /seg.ts?off=auto', async () => {
+  const makeFakePngTs = (offset) => {
+    const buf = new Uint8Array(offset + 600);
+    buf[0] = 0x89;
+    buf[1] = 0x50;
+    buf[offset] = 0x47;
+    buf[offset + 188] = 0x47;
+    buf[offset + 376] = 0x47;
+    return buf;
+  };
+  const seg1 = makeFakePngTs(495);
+  const seg2 = makeFakePngTs(452);
+
+  const origFetch = globalThis.fetch;
+  const env = { TMDB_API_KEY: 'unit-test-secret' };
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith('/master.m3u8')) {
+        return new Response(
+          [
+            '#EXTM3U',
+            '#EXT-X-VERSION:3',
+            '#EXTINF:6.0,',
+            'https://p25.streamvsmov.com/file/x/file-tiktok_1.png',
+            '#EXTINF:6.0,',
+            'https://p25.streamvsmov.com/file/x/file-tiktok_2.png',
+            '#EXT-X-ENDLIST'
+          ].join('\n'),
+          { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl' } }
+        );
+      }
+      if (u.endsWith('file-tiktok_1.png')) return new Response(seg1, { status: 200 });
+      if (u.endsWith('file-tiktok_2.png')) return new Response(seg2, { status: 200 });
+      return new Response('Not Found', { status: 404 });
+    };
+
+    const plRes = await worker.fetch(
+      new Request(`${WORKER_ORIGIN}/clean.m3u8?url=${encodeURIComponent('https://v13.streamvsmov.com/stream/x/master.m3u8')}&ref=${encodeURIComponent('https://vsmov.com/')}`),
+      env
+    );
+    assert.equal(plRes.status, 200);
+    assert.equal(plRes.headers.get('X-AdClean-Unwrap-Png'), 'true');
+    const segUrls = (await plRes.text()).split('\n').filter((l) => l.startsWith(`${WORKER_ORIGIN}/seg.ts?`));
+    assert.equal(segUrls.length, 2);
+    assert.ok(segUrls[0].includes('off=auto'));
+
+    // Both segments with DIFFERENT fake-PNG headers (495 vs 452) decode cleanly to 0x47 MPEG-TS
+    const b1 = new Uint8Array(await (await worker.fetch(new Request(segUrls[0]), env)).arrayBuffer());
+    const b2 = new Uint8Array(await (await worker.fetch(new Request(segUrls[1]), env)).arrayBuffer());
+    assert.equal(b1[0], 0x47);
+    assert.equal(b1.byteLength, 600);
+    assert.equal(b2[0], 0x47);
+    assert.equal(b2.byteLength, 600);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+

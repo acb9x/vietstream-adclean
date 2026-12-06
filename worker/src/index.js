@@ -39,14 +39,19 @@ export function extractYanMediaUrl(html, playerUrl) {
   return null;
 }
 
-export function findMpegTsOffset(bytes) {
-  if (!bytes || bytes.length < 377) return 0;
+export function findMpegTsOffsetStrict(bytes) {
+  if (!bytes || bytes.length < 377) return -1;
   for (let i = 0; i <= bytes.length - 377; i++) {
     if (bytes[i] === 0x47 && bytes[i + 188] === 0x47 && bytes[i + 376] === 0x47) {
       return i;
     }
   }
-  return 0;
+  return -1;
+}
+
+export function findMpegTsOffset(bytes) {
+  const idx = findMpegTsOffsetStrict(bytes);
+  return idx >= 0 ? idx : 0;
 }
 
 async function signSegUrl(segUrl, off, env) {
@@ -185,19 +190,22 @@ async function handleYanPlaylist(reqUrl, env) {
 
 async function handleYanSegment(request, reqUrl, env) {
   const segUrl = reqUrl.searchParams.get('u') || '';
-  const off = Math.max(0, Math.min(8192, parseInt(reqUrl.searchParams.get('off') || '0', 10) || 0));
+  const rawOff = reqUrl.searchParams.get('off') || '0';
+  const isAuto = rawOff === 'auto';
+  const off = isAuto ? 0 : Math.max(0, Math.min(8192, parseInt(rawOff, 10) || 0));
+  const sigOffKey = isAuto ? 'auto' : off;
   const sig = reqUrl.searchParams.get('sig') || '';
 
   if (!isAllowedTargetUrl(segUrl)) {
     return new Response('Invalid segment URL', { status: 400, headers: corsHeaders() });
   }
-  const expectedSig = await signSegUrl(segUrl, off, env);
+  const expectedSig = await signSegUrl(segUrl, sigOffKey, env);
   if (!sig || sig !== expectedSig) {
     return new Response('Forbidden', { status: 403, headers: corsHeaders() });
   }
 
   const upstreamHeaders = { 'User-Agent': DEFAULT_UA, Accept: '*/*' };
-  if (off > 0) upstreamHeaders.Range = `bytes=${off}-`;
+  if (!isAuto && off > 0) upstreamHeaders.Range = `bytes=${off}-`;
 
   const res = await fetch(segUrl, {
     method: request.method === 'HEAD' ? 'HEAD' : 'GET',
@@ -214,6 +222,45 @@ async function handleYanSegment(request, reqUrl, env) {
     'Cache-Control': 'public, max-age=3600',
     'X-Content-Type-Options': 'nosniff'
   });
+
+  if (isAuto) {
+    if (request.method === 'HEAD') {
+      return new Response(null, { status: 200, headers: respHeaders });
+    }
+    let synced = false;
+    let buf = new Uint8Array(0);
+    const autoStripper = new TransformStream({
+      transform(chunk, controller) {
+        if (synced) {
+          controller.enqueue(chunk);
+          return;
+        }
+        const merged = new Uint8Array(buf.byteLength + chunk.byteLength);
+        merged.set(buf, 0);
+        merged.set(chunk, buf.byteLength);
+        buf = merged;
+        const found = findMpegTsOffsetStrict(buf);
+        if (found >= 0) {
+          synced = true;
+          controller.enqueue(buf.subarray(found));
+          buf = null;
+        } else if (buf.byteLength >= 8192) {
+          synced = true;
+          controller.enqueue(buf);
+          buf = null;
+        }
+      },
+      flush(controller) {
+        if (!synced && buf && buf.byteLength) {
+          controller.enqueue(buf);
+        }
+      }
+    });
+    return new Response(res.body.pipeThrough(autoStripper), {
+      status: 200,
+      headers: respHeaders
+    });
+  }
 
   const cl = res.headers.get('content-length');
   if (res.status === 206 || off === 0) {
@@ -614,7 +661,7 @@ export default {
     // Check KV cache for previously cleaned playlist
     let kvCacheKey = null;
     if (env?.PLAYLIST_CACHE) {
-      kvCacheKey = `c:${await sha256Hex(`${reqUrl.origin}|${targetUrl}|${referer}`, 24)}`;
+      kvCacheKey = `c2:${await sha256Hex(`${reqUrl.origin}|${targetUrl}|${referer}`, 24)}`;
       const cached = await env.PLAYLIST_CACHE.get(kvCacheKey);
       if (cached) {
         return new Response(cached, {
@@ -717,13 +764,38 @@ export default {
       canRestoreConvertv
     });
 
+    // Auto-unwrap fake-PNG disguised MPEG-TS segments (e.g. Phim4K / streamvsmov.com variable PNG header)
+    let finalBody = cleaned.body;
+    let fakePngStripped = false;
+    if (!cleaned.isMaster) {
+      const cleanedLines = cleaned.body.split(/\r?\n/);
+      const firstSeg = cleanedLines.find((l) => l && !l.startsWith('#'));
+      if (firstSeg && /\.(?:png|jpe?g|gif|webp|bmp)(?:[?#]|$)/i.test(firstSeg)) {
+        const tsOff = await probeYanSegmentOffset(firstSeg, referer || `${new URL(effectiveUrl).origin}/`);
+        if (tsOff > 0) {
+          fakePngStripped = true;
+          const rewrittenLines = [];
+          for (const ln of cleanedLines) {
+            if (!ln) continue;
+            if (!ln.startsWith('#') && /\.(?:png|jpe?g|gif|webp|bmp)(?:[?#]|$)/i.test(ln)) {
+              const sig = await signSegUrl(ln, 'auto', env);
+              rewrittenLines.push(`${reqUrl.origin}/seg.ts?u=${encodeURIComponent(ln)}&off=auto&sig=${sig}&f=.ts`);
+            } else {
+              rewrittenLines.push(ln);
+            }
+          }
+          finalBody = rewrittenLines.join('\n') + '\n';
+        }
+      }
+    }
+
     if (env?.PLAYLIST_CACHE && kvCacheKey) {
-      await env.PLAYLIST_CACHE.put(kvCacheKey, cleaned.body, {
+      await env.PLAYLIST_CACHE.put(kvCacheKey, finalBody, {
         expirationTtl: CLEAN_CACHE_TTL_SECONDS
       });
     }
 
-    return new Response(cleaned.body, {
+    return new Response(finalBody, {
       status: 200,
       headers: corsHeaders({
         'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
@@ -732,7 +804,8 @@ export default {
         'X-AdClean-Cache': 'MISS',
         'X-AdClean-Is-Master': String(cleaned.isMaster),
         'X-AdClean-Removed-Ads': String(cleaned.removedAds),
-        'X-AdClean-Restored-Banners': String(cleaned.restoredBanners)
+        'X-AdClean-Restored-Banners': String(cleaned.restoredBanners),
+        'X-AdClean-Unwrap-Png': String(fakePngStripped)
       })
     });
   }
