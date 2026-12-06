@@ -741,3 +741,120 @@ test('v1.7.0 /clean.m3u8 auto-unwraps variable-size fake-PNG MPEG-TS segments vi
   }
 });
 
+test('/meta-fix/manifest.json serves series-only meta manifest with zero catalogs', async () => {
+  const res = await worker.fetch(new Request(`${WORKER_ORIGIN}/meta-fix/manifest.json`));
+  assert.equal(res.status, 200);
+  const manifest = await res.json();
+  assert.equal(manifest.id, 'org.acb9x.vietstream.metafix');
+  assert.deepEqual(manifest.types, ['series']);
+  assert.deepEqual(manifest.catalogs, []);
+  assert.equal(manifest.resources[0].name, 'meta');
+  assert.deepEqual(manifest.resources[0].idPrefixes, ['tt', 'tmdb:']);
+});
+
+test('/meta-fix/meta/series rescues empty videos from Nuvio Catalog via TMDB tmdb:<id> lookup', async () => {
+  const origFetch = globalThis.fetch;
+  const env = { TMDB_API_KEY: 'unit-test-tmdb' };
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u === 'https://catalog.nuvio.tv/meta/series/tt33501934.json') {
+        return new Response(
+          JSON.stringify({ meta: { id: 'tt33501934', type: 'series', name: 'Tales of Herding Gods', videos: [] } }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('api.themoviedb.org/3/find/tt33501934')) {
+        return new Response(JSON.stringify({ tv_results: [{ id: 236534 }] }), { status: 200 });
+      }
+      if (u === 'https://catalog.nuvio.tv/meta/series/tmdb%3A236534.json') {
+        return new Response(
+          JSON.stringify({
+            meta: {
+              id: 'tmdb:236534',
+              type: 'series',
+              name: 'Tales of Herding Gods',
+              videos: [
+                { id: 'tmdb:236534:1:1', season: 1, episode: 1, title: 'Episode 1' },
+                { id: 'tmdb:236534:1:87', season: 1, episode: 87, title: 'Episode 87' },
+                { id: 'tmdb:236534:1:112', season: 1, episode: 112, title: 'Episode 112' }
+              ]
+            }
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    const res = await worker.fetch(new Request(`${WORKER_ORIGIN}/meta-fix/meta/series/tt33501934.json`), env);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('X-MetaFix-Mode'), 'nuvio-tmdb-rescue');
+    assert.equal(res.headers.get('X-MetaFix-Videos'), '3');
+    const body = await res.json();
+    assert.equal(body.meta.id, 'tt33501934');
+    assert.equal(body.meta.videos.length, 3);
+    assert.equal(body.meta.videos[1].id, 'tt33501934:1:87');
+    assert.equal(body.meta.videos[2].id, 'tt33501934:1:112');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('/meta-fix/meta/series passes through healthy Nuvio Catalog series untouched and falls back to Cinemeta when TMDB fails', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    // 1. Passthrough case
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u === 'https://catalog.nuvio.tv/meta/series/tt27432264.json') {
+        return new Response(
+          JSON.stringify({
+            meta: {
+              id: 'tt27432264',
+              type: 'series',
+              name: 'Renegade Immortal',
+              videos: [{ id: 'tt27432264:1:1', season: 1, episode: 1 }]
+            }
+          }),
+          { status: 200 }
+        );
+      }
+      throw new Error('Unexpected upstream call: ' + u);
+    };
+    const passRes = await worker.fetch(new Request(`${WORKER_ORIGIN}/meta-fix/meta/series/tt27432264.json`), {});
+    assert.equal(passRes.status, 200);
+    assert.equal(passRes.headers.get('X-MetaFix-Mode'), 'passthrough');
+
+    // 2. Cinemeta fallback when Nuvio Catalog returns empty videos and no TMDB key
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u === 'https://catalog.nuvio.tv/meta/series/tt99999999.json') {
+        return new Response(JSON.stringify({ meta: { id: 'tt99999999', type: 'series', name: 'Test', videos: [] } }), { status: 200 });
+      }
+      if (u === 'https://v3-cinemeta.strem.io/meta/series/tt99999999.json') {
+        return new Response(
+          JSON.stringify({
+            meta: {
+              id: 'tt99999999',
+              type: 'series',
+              name: 'Test',
+              videos: [{ id: 'tt99999999:1:10', season: 1, episode: 10, name: 'Ep 10' }]
+            }
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+    const cmRes = await worker.fetch(new Request(`${WORKER_ORIGIN}/meta-fix/meta/series/tt99999999.json`), {});
+    assert.equal(cmRes.status, 200);
+    assert.equal(cmRes.headers.get('X-MetaFix-Mode'), 'cinemeta-rescue');
+    const cmBody = await cmRes.json();
+    assert.equal(cmBody.meta.videos.length, 1);
+    assert.equal(cmBody.meta.videos[0].id, 'tt99999999:1:10');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+

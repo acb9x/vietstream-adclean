@@ -4,6 +4,7 @@ import {
   isAllowedTargetUrl
 } from './cleaner.js';
 import { buildManifest, getStremioStreams, isYanPlayerHost } from './providers.js';
+import { buildMetaFixManifest, resolveSeriesMetaFix } from './metafix.js';
 
 const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -553,6 +554,8 @@ export default {
           endpoints: [
             'GET /manifest.json',
             'GET /stream/:type/:id.json',
+            'GET /meta-fix/manifest.json',
+            'GET /meta-fix/meta/series/:id.json',
             'POST /clean',
             'GET /p/<id>.m3u8',
             'GET /clean.m3u8?url=...&ref=...',
@@ -574,6 +577,79 @@ export default {
           'Cache-Control': 'public, max-age=300'
         })
       });
+    }
+
+    if (reqUrl.pathname === '/meta-fix/manifest.json') {
+      return new Response(JSON.stringify(buildMetaFixManifest()), {
+        status: 200,
+        headers: corsHeaders({
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'public, max-age=300'
+        })
+      });
+    }
+
+    const metaFixMatch = reqUrl.pathname.match(/^\/meta-fix\/meta\/series\/(.+)\.json$/i);
+    if (metaFixMatch) {
+      const rawId = metaFixMatch[1];
+      const bypassCache = reqUrl.searchParams.get('nocache') === '1';
+      const edgeCache = typeof caches !== 'undefined' ? caches.default : null;
+      const cacheKey = new Request(`${reqUrl.origin}/meta-fix/meta/series/${rawId}.json`, { method: 'GET' });
+
+      if (edgeCache && !bypassCache) {
+        try {
+          const hit = await edgeCache.match(cacheKey);
+          if (hit) {
+            const headers = new Headers(hit.headers);
+            headers.set('X-MetaFix-Cache', 'HIT');
+            return new Response(hit.body, { status: hit.status, headers });
+          }
+        } catch {
+          // ignore edge cache errors
+        }
+      }
+
+      const { meta, mode } = await resolveSeriesMetaFix(
+        rawId,
+        env?.TMDB_API_KEY || '',
+        env?.PLAYLIST_CACHE || null
+      );
+      if (!meta) {
+        return new Response(JSON.stringify({ meta: null }), {
+          status: 404,
+          headers: corsHeaders({
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'public, max-age=60',
+            'X-MetaFix-Cache': 'MISS',
+            'X-MetaFix-Mode': mode
+          })
+        });
+      }
+
+      const videoCount = Array.isArray(meta.videos) ? meta.videos.length : 0;
+      const ttl = videoCount > 0 ? 3600 : 120;
+      const resp = new Response(JSON.stringify({ meta }), {
+        status: 200,
+        headers: corsHeaders({
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': `public, max-age=${ttl}`,
+          'X-MetaFix-Cache': 'MISS',
+          'X-MetaFix-Mode': mode,
+          'X-MetaFix-Videos': String(videoCount)
+        })
+      });
+
+      if (edgeCache && !bypassCache && videoCount > 0) {
+        try {
+          const putPromise = edgeCache.put(cacheKey, resp.clone());
+          if (ctx?.waitUntil) ctx.waitUntil(putPromise);
+          else await putPromise;
+        } catch {
+          // ignore edge cache write errors
+        }
+      }
+
+      return resp;
     }
 
     const streamMatch = reqUrl.pathname.match(/^\/stream\/(movie|series)\/(.+)\.json$/i);

@@ -11,8 +11,13 @@ Add-on Stremio/Nuvio **100% Cloud** (`v1.7.0`) tích hợp đa nguồn phim Vi�
 
 ## Link Manifest cài Addon Stremio/Nuvio (100% Cloud)
 
+- **Nguồn phim Việt (Stream):**
 ```
 https://vietstream-adclean.vietstream-adclean.workers.dev/manifest.json
+```
+- **Meta Chuẩn Tập (tự vá lỗi mất danh sách tập `videos: []` từ Nuvio Catalog cho phim bộ / hoạt hình 3D, đặt ở vị trí đầu tiên):**
+```
+https://vietstream-adclean.vietstream-adclean.workers.dev/meta-fix/manifest.json
 ```
 
 ## Chạy test & Deploy lại Worker
