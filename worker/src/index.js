@@ -489,7 +489,7 @@ async function handleServeStored(id, env) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: corsHeaders() });
     }
@@ -501,6 +501,7 @@ export default {
         JSON.stringify({
           ok: true,
           service: 'vietstream-adclean',
+          version: buildManifest().version,
           manifest: `${reqUrl.origin}/manifest.json`,
           endpoints: [
             'GET /manifest.json',
@@ -532,14 +533,51 @@ export default {
     if (streamMatch) {
       const type = streamMatch[1].toLowerCase();
       const rawId = streamMatch[2];
-      const streams = await getStremioStreams(type, rawId, reqUrl.origin, env?.TMDB_API_KEY || '');
-      return new Response(JSON.stringify({ streams }), {
+      const bypassCache = reqUrl.searchParams.get('nocache') === '1';
+      const edgeCache = typeof caches !== 'undefined' ? caches.default : null;
+      const cacheKey = new Request(`${reqUrl.origin}/stream/${type}/${rawId}.json`, { method: 'GET' });
+
+      if (edgeCache && !bypassCache) {
+        try {
+          const hit = await edgeCache.match(cacheKey);
+          if (hit) {
+            const headers = new Headers(hit.headers);
+            headers.set('X-Stream-Cache', 'HIT');
+            return new Response(hit.body, { status: hit.status, headers });
+          }
+        } catch {
+          // ignore edge cache errors
+        }
+      }
+
+      const streams = await getStremioStreams(
+        type,
+        rawId,
+        reqUrl.origin,
+        env?.TMDB_API_KEY || '',
+        env?.PLAYLIST_CACHE || null
+      );
+      const ttl = streams.length > 0 ? 600 : 30;
+      const resp = new Response(JSON.stringify({ streams }), {
         status: 200,
         headers: corsHeaders({
           'Content-Type': 'application/json; charset=utf-8',
-          'Cache-Control': 'public, max-age=120'
+          'Cache-Control': `public, max-age=${ttl}`,
+          'X-Stream-Cache': 'MISS'
         })
       });
+
+      if (edgeCache && !bypassCache && streams.length > 0) {
+        try {
+          const putPromise = edgeCache.put(cacheKey, resp.clone());
+          if (ctx?.waitUntil) ctx.waitUntil(putPromise);
+          else await putPromise;
+        } catch {
+          // ignore edge cache write errors
+        }
+      }
+
+      return resp;
     }
 
     if (reqUrl.pathname === '/clean' && request.method === 'POST') {

@@ -17,9 +17,12 @@ import {
   findYanFallbackEpisodeLink,
   parseHhhtqTeamSearchResults,
   parseHhtqNetSearchResults,
+  parseStremioId,
   parseYanButtons,
   parseYanSearchResults,
-  pickArchiveMp4
+  pickArchiveMp4,
+  scoreItem,
+  stripSeasonSuffix
 } from '../src/providers.js';
 
 const WORKER_ORIGIN = 'https://vietstream-adclean.example.workers.dev';
@@ -605,5 +608,77 @@ test('HoathinhTrungQuoc.net & HHHTQ.team parsers and canonical dedup work cleanl
   const k1 = canonicalStreamKey(`${WORKER_ORIGIN}/clean.m3u8?url=${encodeURIComponent(MASTER_URL)}&ref=${encodeURIComponent('https://kkphim2.com/')}`);
   const k2 = canonicalStreamKey(`${WORKER_ORIGIN}/clean.m3u8?url=${encodeURIComponent(MASTER_URL)}&ref=${encodeURIComponent('https://hoathinhtrungquoc.net/')}`);
   assert.equal(k1, k2);
+});
+
+test('v1.7.0 multi-season TMDB/IMDb matching, stripSeasonSuffix, and Kitsu ID parsing work accurately', () => {
+  // 1. Kitsu, TMDB & IMDb ID parsing
+  assert.deepEqual(parseStremioId('kitsu:41370:19'), { idType: 'kitsu', baseId: '41370', season: 1, episode: 19 });
+  assert.deepEqual(parseStremioId('kitsu:41370:2:5'), { idType: 'kitsu', baseId: '41370', season: 2, episode: 5 });
+  assert.deepEqual(parseStremioId('tmdb:93405:2:1'), { idType: 'tmdb', baseId: '93405', season: 2, episode: 1 });
+  assert.deepEqual(parseStremioId('tt10919420:3:1'), { idType: 'imdb', baseId: 'tt10919420', season: 3, episode: 1 });
+
+  // 2. Season suffix stripping
+  assert.equal(stripSeasonSuffix('Trò Chơi Con Mực (Phần 2)'), 'tro choi con muc');
+  assert.equal(stripSeasonSuffix('Squid Game - Season 3'), 'squid game');
+  assert.equal(stripSeasonSuffix('The Last of Us (Season 2)'), 'the last of us');
+
+  // 3. Multi-season scoring with TMDB/IMDb IDs & release-year drift (2024/2025 vs 2021)
+  const squidInfo = {
+    titles: ['Trò Chơi Con Mực', 'Squid Game'],
+    year: 2021,
+    tmdbId: '93405',
+    imdbId: 'tt10919420',
+    mediaType: 'tv',
+    isAnimation: false
+  };
+  const sgChallengeS2 = {
+    slug: 'thu-thach-s2',
+    name: 'Thử Thách Trò Chơi Con Mực (Phần 2)',
+    originalName: 'Squid Game: The Challenge (Season 2)',
+    year: 2025,
+    tmdbId: '204082',
+    tmdbSeason: 2,
+    imdbId: 'tt28104766'
+  };
+  const sgS1NoId = {
+    slug: 'tro-choi-con-muc-phan-1',
+    name: 'Trò Chơi Con Mực (Phần 1)',
+    originalName: 'Squid Game (Season 1)',
+    year: 2021,
+    tmdbId: null,
+    tmdbSeason: null,
+    imdbId: null
+  };
+  const sgS2 = {
+    slug: 'tro-choi-con-muc-phan-2',
+    name: 'Trò Chơi Con Mực (Phần 2)',
+    originalName: 'Squid Game (Season 2)',
+    year: 2024,
+    tmdbId: '93405',
+    tmdbSeason: 2,
+    imdbId: 'tt10919420'
+  };
+  const sgS3 = {
+    slug: 'tro-choi-con-muc-phan-3',
+    name: 'Trò Chơi Con Mực (Phần 3)',
+    originalName: 'Squid Game (Season 3)',
+    year: 2025,
+    tmdbId: '93405',
+    tmdbSeason: 3,
+    imdbId: 'tt10919420'
+  };
+
+  // Asking for Season 2: sgS2 wins cleanly (>200), sgS3 & sgS1 rejected (<0), Challenge rejected
+  assert.ok(scoreItem(sgS2, squidInfo, 2, true) >= 250);
+  assert.ok(scoreItem(sgS3, squidInfo, 2, true) < 0);
+  assert.ok(scoreItem(sgS1NoId, squidInfo, 2, true) < 0);
+  assert.ok(scoreItem(sgChallengeS2, squidInfo, 2, true) < scoreItem(sgS2, squidInfo, 2, true));
+
+  // Asking for Season 1: sgS1NoId (no tmdbId on KKphim!) still matches cleanly via base title!
+  assert.ok(scoreItem(sgS1NoId, squidInfo, 1, true) >= 140);
+  assert.ok(scoreItem(sgS2, squidInfo, 1, true) < 0);
+
+  // Asking for Season 3: sgS3 wins cleanly
+  assert.ok(scoreItem(sgS3, squidInfo, 3, true) >= 250);
 });
 
