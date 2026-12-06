@@ -858,3 +858,64 @@ test('/meta-fix/meta/series passes through healthy Nuvio Catalog series untouche
   }
 });
 
+test('/nuvio-catalog/ wraps catalog.nuvio.tv manifest, proxies catalogs & movie meta, and self-heals series meta', async () => {
+  const origFetch = globalThis.fetch;
+  const env = { TMDB_API_KEY: 'unit-test-tmdb' };
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u === 'https://catalog.nuvio.tv/manifest.json') {
+        return new Response(
+          JSON.stringify({
+            id: 'com.nuvio.tmdb.catalogs',
+            version: '1.2.0',
+            name: 'Nuvio Catalog Addon',
+            resources: ['catalog', { name: 'meta', types: ['movie', 'series'], idPrefixes: ['tt', 'tmdb:'] }],
+            types: ['movie', 'series'],
+            catalogs: [{ type: 'movie', id: 'trending-movies', name: 'Trending Movies' }]
+          }),
+          { status: 200 }
+        );
+      }
+      if (u === 'https://catalog.nuvio.tv/catalog/movie/trending-movies.json') {
+        return new Response(JSON.stringify({ metas: [{ id: 'tt15239678', name: 'Dune 2' }] }), { status: 200 });
+      }
+      if (u === 'https://catalog.nuvio.tv/meta/series/tt33501934.json') {
+        return new Response(JSON.stringify({ meta: { id: 'tt33501934', type: 'series', name: 'Tales', videos: [] } }), { status: 200 });
+      }
+      if (u.includes('api.themoviedb.org/3/find/tt33501934')) {
+        return new Response(JSON.stringify({ tv_results: [{ id: 236534 }] }), { status: 200 });
+      }
+      if (u === 'https://catalog.nuvio.tv/meta/series/tmdb%3A236534.json') {
+        return new Response(
+          JSON.stringify({
+            meta: { id: 'tt33501934', type: 'series', name: 'Tales', videos: [{ id: 'tt33501934:1:87', season: 1, episode: 87 }] }
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    const mfRes = await worker.fetch(new Request(`${WORKER_ORIGIN}/nuvio-catalog/manifest.json`), env);
+    assert.equal(mfRes.status, 200);
+    const mf = await mfRes.json();
+    assert.equal(mf.id, 'com.nuvio.tmdb.catalogs');
+    assert.equal(mf.name, 'Nuvio Catalog (Chuẩn Tập)');
+    assert.equal(mf.catalogs.length, 1);
+
+    const catRes = await worker.fetch(new Request(`${WORKER_ORIGIN}/nuvio-catalog/catalog/movie/trending-movies.json`), env);
+    assert.equal(catRes.status, 200);
+    const cat = await catRes.json();
+    assert.equal(cat.metas[0].id, 'tt15239678');
+
+    const metaRes = await worker.fetch(new Request(`${WORKER_ORIGIN}/nuvio-catalog/meta/series/tt33501934.json`), env);
+    assert.equal(metaRes.status, 200);
+    assert.equal(metaRes.headers.get('X-MetaFix-Mode'), 'nuvio-tmdb-rescue');
+    const meta = await metaRes.json();
+    assert.equal(meta.meta.videos[0].id, 'tt33501934:1:87');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+

@@ -4,7 +4,12 @@ import {
   isAllowedTargetUrl
 } from './cleaner.js';
 import { buildManifest, getStremioStreams, isYanPlayerHost } from './providers.js';
-import { buildMetaFixManifest, resolveSeriesMetaFix } from './metafix.js';
+import {
+  buildMetaFixManifest,
+  fetchWrappedNuvioCatalogManifest,
+  proxyNuvioCatalogPath,
+  resolveSeriesMetaFix
+} from './metafix.js';
 
 const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -556,6 +561,9 @@ export default {
             'GET /stream/:type/:id.json',
             'GET /meta-fix/manifest.json',
             'GET /meta-fix/meta/series/:id.json',
+            'GET /nuvio-catalog/manifest.json',
+            'GET /nuvio-catalog/catalog/:type/:id.json',
+            'GET /nuvio-catalog/meta/:type/:id.json',
             'POST /clean',
             'GET /p/<id>.m3u8',
             'GET /clean.m3u8?url=...&ref=...',
@@ -579,6 +587,77 @@ export default {
       });
     }
 
+    if (reqUrl.pathname === '/nuvio-catalog/manifest.json') {
+      const bypassCache = reqUrl.searchParams.get('nocache') === '1';
+      const edgeCache = typeof caches !== 'undefined' ? caches.default : null;
+      const cacheKey = new Request(`${reqUrl.origin}/nuvio-catalog/manifest.json`, { method: 'GET' });
+      if (edgeCache && !bypassCache) {
+        try {
+          const hit = await edgeCache.match(cacheKey);
+          if (hit) return new Response(hit.body, { status: hit.status, headers: hit.headers });
+        } catch {
+          // ignore
+        }
+      }
+      const manifest = await fetchWrappedNuvioCatalogManifest();
+      const resp = new Response(JSON.stringify(manifest), {
+        status: 200,
+        headers: corsHeaders({
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'public, max-age=3600'
+        })
+      });
+      if (edgeCache && !bypassCache && Array.isArray(manifest.catalogs) && manifest.catalogs.length > 0) {
+        try {
+          const putPromise = edgeCache.put(cacheKey, resp.clone());
+          if (ctx?.waitUntil) ctx.waitUntil(putPromise);
+          else await putPromise;
+        } catch {
+          // ignore
+        }
+      }
+      return resp;
+    }
+
+    if (reqUrl.pathname.startsWith('/nuvio-catalog/catalog/') || reqUrl.pathname.startsWith('/nuvio-catalog/meta/movie/')) {
+      const subPath = reqUrl.pathname.slice('/nuvio-catalog'.length);
+      const bypassCache = reqUrl.searchParams.get('nocache') === '1';
+      const edgeCache = typeof caches !== 'undefined' ? caches.default : null;
+      const cacheKey = new Request(`${reqUrl.origin}${reqUrl.pathname}${reqUrl.search}`, { method: 'GET' });
+      if (edgeCache && !bypassCache) {
+        try {
+          const hit = await edgeCache.match(cacheKey);
+          if (hit) {
+            const headers = new Headers(hit.headers);
+            headers.set('X-NuvioCat-Cache', 'HIT');
+            return new Response(hit.body, { status: hit.status, headers });
+          }
+        } catch {
+          // ignore
+        }
+      }
+      const proxied = await proxyNuvioCatalogPath(subPath, reqUrl.search);
+      const ttl = proxied.status === 200 ? (subPath.startsWith('/meta/') ? 3600 : 600) : 30;
+      const resp = new Response(proxied.body, {
+        status: proxied.status,
+        headers: corsHeaders({
+          'Content-Type': proxied.contentType,
+          'Cache-Control': `public, max-age=${ttl}`,
+          'X-NuvioCat-Cache': 'MISS'
+        })
+      });
+      if (edgeCache && !bypassCache && proxied.status === 200) {
+        try {
+          const putPromise = edgeCache.put(cacheKey, resp.clone());
+          if (ctx?.waitUntil) ctx.waitUntil(putPromise);
+          else await putPromise;
+        } catch {
+          // ignore
+        }
+      }
+      return resp;
+    }
+
     if (reqUrl.pathname === '/meta-fix/manifest.json') {
       return new Response(JSON.stringify(buildMetaFixManifest()), {
         status: 200,
@@ -589,7 +668,7 @@ export default {
       });
     }
 
-    const metaFixMatch = reqUrl.pathname.match(/^\/meta-fix\/meta\/series\/(.+)\.json$/i);
+    const metaFixMatch = reqUrl.pathname.match(/^\/(?:meta-fix|nuvio-catalog)\/meta\/series\/(.+)\.json$/i);
     if (metaFixMatch) {
       const rawId = metaFixMatch[1];
       const bypassCache = reqUrl.searchParams.get('nocache') === '1';

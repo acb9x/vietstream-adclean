@@ -26,6 +26,56 @@ export function buildMetaFixManifest() {
   };
 }
 
+export async function fetchWrappedNuvioCatalogManifest() {
+  const upstream = await fetchJson(`${NUVIO_CATALOG_ORIGIN}/manifest.json`, 6000);
+  if (upstream && typeof upstream === 'object' && upstream.id) {
+    return {
+      ...upstream,
+      name: 'Nuvio Catalog (Chuẩn Tập)'
+    };
+  }
+  return {
+    id: 'com.nuvio.tmdb.catalogs',
+    version: '1.2.0',
+    name: 'Nuvio Catalog (Chuẩn Tập)',
+    description: 'Catalog addon for Nuvio powered by TMDB (with self-healing series episode rescue).',
+    resources: [
+      'catalog',
+      { name: 'meta', types: ['movie', 'series'], idPrefixes: ['tt', 'tmdb:'] }
+    ],
+    types: ['movie', 'series'],
+    catalogs: []
+  };
+}
+
+export async function proxyNuvioCatalogPath(subPath, search = '') {
+  const target = `${NUVIO_CATALOG_ORIGIN}${subPath}${search || ''}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(target, {
+      method: 'GET',
+      headers: { 'User-Agent': UA, Accept: 'application/json' },
+      redirect: 'follow',
+      signal: controller.signal
+    });
+    const text = await res.text();
+    return {
+      status: res.status,
+      contentType: res.headers.get('content-type') || 'application/json; charset=utf-8',
+      body: text
+    };
+  } catch {
+    return {
+      status: 502,
+      contentType: 'application/json; charset=utf-8',
+      body: JSON.stringify({ metas: [] })
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function fetchJson(url, timeoutMs = 4500) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
