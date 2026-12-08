@@ -919,3 +919,106 @@ test('/nuvio-catalog/ wraps catalog.nuvio.tv manifest, proxies catalogs & movie 
   }
 });
 
+test('/yan.m3u8 emits direct RFC 8216 #EXT-X-BYTERANGE URLs when CDN supports 206 + consistent offset, and falls back to /seg.ts when offsets vary', async () => {
+  const makeFakePngTs = (offset) => {
+    const buf = new Uint8Array(offset + 600);
+    buf[0] = 0x89;
+    buf[1] = 0x50;
+    buf[offset] = 0x47;
+    buf[offset + 188] = 0x47;
+    buf[offset + 376] = 0x47;
+    return buf;
+  };
+  const seg265 = makeFakePngTs(265);
+  const seg310 = makeFakePngTs(310);
+
+  const origFetch = globalThis.fetch;
+  const env = { TMDB_API_KEY: 'unit-test-secret' };
+  try {
+    // 1. Consistent 265-byte fake-PNG + HTTP 206 Content-Range -> direct-byterange mode (no /seg.ts proxy!)
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith('/direct.m3u8')) {
+        return new Response(
+          [
+            '#EXTM3U',
+            '#EXT-X-VERSION:3',
+            '#EXTINF:6.0,',
+            'https://sf16-ads-format-sign.tiktokcdn.com/obj/seg0',
+            '#EXTINF:6.0,',
+            'https://sf16-ads-format-sign.tiktokcdn.com/obj/seg1',
+            '#EXTINF:6.0,',
+            'https://sf16-ads-format-sign.tiktokcdn.com/obj/seg2',
+            '#EXT-X-ENDLIST'
+          ].join('\n'),
+          { status: 200 }
+        );
+      }
+      if (u.includes('tiktokcdn.com')) {
+        const range = init?.headers?.Range || '';
+        if (range === 'bytes=0-4095') return new Response(seg265, { status: 206 });
+        if (range.startsWith('bytes=265-')) {
+          return new Response(seg265.subarray(265), {
+            status: 206,
+            headers: { 'Content-Range': 'bytes 265-864/865' }
+          });
+        }
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    const directRes = await worker.fetch(
+      new Request(`${WORKER_ORIGIN}/yan.m3u8?src=${encodeURIComponent('https://scontent-sin2-3-xx.streamrpt2.site/o1/direct.m3u8')}`),
+      env
+    );
+    assert.equal(directRes.status, 200);
+    assert.equal(directRes.headers.get('X-Yan-Ts-Offset'), '265');
+    assert.equal(directRes.headers.get('X-Yan-Mode'), 'direct-byterange');
+    const directText = await directRes.text();
+    assert.ok(directText.includes('#EXT-X-VERSION:4'));
+    assert.ok(directText.includes('#EXT-X-BYTERANGE:67108864@265\nhttps://sf16-ads-format-sign.tiktokcdn.com/obj/seg0'));
+    assert.ok(directText.includes('#EXT-X-BYTERANGE:67108864@265\nhttps://sf16-ads-format-sign.tiktokcdn.com/obj/seg2'));
+    assert.equal(directText.includes('/seg.ts?'), false);
+
+    // 2. Variable offset across segments -> safely falls back to /seg.ts proxy
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith('/vary.m3u8')) {
+        return new Response(
+          [
+            '#EXTM3U',
+            '#EXT-X-VERSION:3',
+            '#EXTINF:6.0,',
+            'https://sf16-ads-format-sign.tiktokcdn.com/obj/v0',
+            '#EXTINF:6.0,',
+            'https://sf16-ads-format-sign.tiktokcdn.com/obj/v1',
+            '#EXT-X-ENDLIST'
+          ].join('\n'),
+          { status: 200 }
+        );
+      }
+      if (u.endsWith('/v0')) {
+        const range = init?.headers?.Range || '';
+        if (range === 'bytes=0-4095') return new Response(seg265, { status: 206 });
+        if (range.startsWith('bytes=265-')) {
+          return new Response(seg265.subarray(265), { status: 206, headers: { 'Content-Range': 'bytes 265-864/865' } });
+        }
+      }
+      if (u.endsWith('/v1')) return new Response(seg310, { status: 206 });
+      return new Response('Not Found', { status: 404 });
+    };
+
+    const varyRes = await worker.fetch(
+      new Request(`${WORKER_ORIGIN}/yan.m3u8?src=${encodeURIComponent('https://scontent-sin2-3-xx.streamrpt2.site/o1/vary.m3u8')}`),
+      env
+    );
+    assert.equal(varyRes.status, 200);
+    assert.equal(varyRes.headers.get('X-Yan-Mode'), 'proxy-seg');
+    const varyText = await varyRes.text();
+    assert.ok(varyText.includes(`${WORKER_ORIGIN}/seg.ts?`));
+    assert.equal(varyText.includes('#EXT-X-BYTERANGE:'), false);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+

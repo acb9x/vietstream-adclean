@@ -17,6 +17,7 @@ const MAX_PLAYLIST_BYTES = 2 * 1024 * 1024;
 const KV_TTL_SECONDS = 24 * 60 * 60; // 24 hours auto-expiry
 const CLEAN_CACHE_TTL_SECONDS = 10 * 60; // 10 minutes cache for /clean.m3u8
 const YAN_CACHE_TTL_SECONDS = 5 * 60; // 5 minutes cache for /yan.m3u8
+const DIRECT_BYTERANGE_LEN = 67108864; // 64 MiB open-ended HLS byte-range (clamped cleanly by 206 EOF)
 
 export function extractYanMediaUrl(html, playerUrl) {
   const text = String(html || '');
@@ -82,6 +83,50 @@ async function probeYanSegmentOffset(segUrl, referer) {
   }
 }
 
+async function probeYanDirectByterange(segUrls, tsOffset) {
+  if (!tsOffset || tsOffset <= 0 || !Array.isArray(segUrls) || !segUrls.length) return false;
+  const firstSeg = segUrls[0];
+  const extraSamples = [];
+  if (segUrls.length >= 2 && segUrls[1] !== firstSeg) extraSamples.push(segUrls[1]);
+  const lastSeg = segUrls[segUrls.length - 1];
+  if (segUrls.length >= 3 && lastSeg !== firstSeg && !extraSamples.includes(lastSeg)) {
+    extraSamples.push(lastSeg);
+  }
+
+  // 1. Verify upstream honors direct (Referer-less) RFC 8216 BYTERANGE 206 request
+  const checkRange = async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const endByte = tsOffset + DIRECT_BYTERANGE_LEN - 1;
+      const res = await fetch(firstSeg, {
+        method: 'GET',
+        headers: { 'User-Agent': DEFAULT_UA, Range: `bytes=${tsOffset}-${endByte}` },
+        redirect: 'follow',
+        signal: controller.signal
+      });
+      const cr = res.headers.get('content-range') || '';
+      const ok = res.status === 206 && new RegExp(`^bytes\\s+${tsOffset}-`, 'i').test(cr);
+      try {
+        await res.body?.cancel();
+      } catch {
+        // ignore cancel errors
+      }
+      return ok;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  // 2. Verify sampled segments share the exact same fake-PNG header offset (Referer-less)
+  const checkSameOffset = async (u) => (await probeYanSegmentOffset(u, '')) === tsOffset;
+
+  const results = await Promise.all([checkRange(), ...extraSamples.map(checkSameOffset)]);
+  return results.every(Boolean);
+}
+
 async function handleYanPlaylist(reqUrl, env) {
   const srcUrl = reqUrl.searchParams.get('src') || '';
   const referer = reqUrl.searchParams.get('ref') || 'https://yanhh3d.you/';
@@ -91,7 +136,7 @@ async function handleYanPlaylist(reqUrl, env) {
 
   let kvKey = null;
   if (env?.PLAYLIST_CACHE) {
-    kvKey = `y:${await sha256Hex(`${reqUrl.origin}|${srcUrl}`, 24)}`;
+    kvKey = `y2:${await sha256Hex(`${reqUrl.origin}|${srcUrl}`, 24)}`;
     const cached = await env.PLAYLIST_CACHE.get(kvKey);
     if (cached) {
       return new Response(cached, {
@@ -138,27 +183,36 @@ async function handleYanPlaylist(reqUrl, env) {
 
   const lines = mediaText.split(/\r?\n/);
   const mediaOriginRef = `${new URL(effectiveMediaUrl).origin}/`;
-  let firstSegAbs = null;
+  const allSegUrls = [];
   for (const raw of lines) {
     const ln = raw.trim();
     if (ln && !ln.startsWith('#')) {
       try {
-        firstSegAbs = new URL(ln, effectiveMediaUrl).href;
+        allSegUrls.push(new URL(ln, effectiveMediaUrl).href);
       } catch {
-        firstSegAbs = ln;
+        allSegUrls.push(ln);
       }
-      break;
     }
   }
+  const firstSegAbs = allSegUrls[0] || null;
 
   const tsOffset = firstSegAbs ? await probeYanSegmentOffset(firstSegAbs, mediaOriginRef) : 0;
+  const useDirectByterange =
+    tsOffset > 0 ? await probeYanDirectByterange(allSegUrls, tsOffset) : false;
 
   const outLines = [];
+  let hasVersionTag = false;
   for (const raw of lines) {
     const ln = raw.trim();
     if (!ln) continue;
     if (ln.startsWith('#')) {
-      outLines.push(ln);
+      if (useDirectByterange && /^#EXT-X-VERSION:/i.test(ln)) {
+        hasVersionTag = true;
+        const ver = parseInt(ln.split(':')[1] || '3', 10) || 3;
+        outLines.push(`#EXT-X-VERSION:${Math.max(4, ver)}`);
+      } else {
+        outLines.push(ln);
+      }
     } else {
       let absSeg = ln;
       try {
@@ -166,7 +220,10 @@ async function handleYanPlaylist(reqUrl, env) {
       } catch {
         // keep
       }
-      if (tsOffset > 0 || /\.png(?:[?#]|$)/i.test(absSeg)) {
+      if (useDirectByterange) {
+        outLines.push(`#EXT-X-BYTERANGE:${DIRECT_BYTERANGE_LEN}@${tsOffset}`);
+        outLines.push(absSeg);
+      } else if (tsOffset > 0 || /\.png(?:[?#]|$)/i.test(absSeg)) {
         const sig = await signSegUrl(absSeg, tsOffset, env);
         outLines.push(
           `${reqUrl.origin}/seg.ts?u=${encodeURIComponent(absSeg)}&off=${tsOffset}&sig=${sig}&f=.ts`
@@ -176,6 +233,15 @@ async function handleYanPlaylist(reqUrl, env) {
       }
     }
   }
+  if (useDirectByterange && !hasVersionTag && outLines[0] === '#EXTM3U') {
+    outLines.splice(1, 0, '#EXT-X-VERSION:4');
+  }
+
+  const yanMode = useDirectByterange
+    ? 'direct-byterange'
+    : tsOffset > 0
+      ? 'proxy-seg'
+      : 'direct-clean';
 
   const finalBody = outLines.join('\n') + '\n';
   if (env?.PLAYLIST_CACHE && kvKey) {
@@ -189,7 +255,8 @@ async function handleYanPlaylist(reqUrl, env) {
       'Cache-Control': 'public, max-age=180',
       'X-Content-Type-Options': 'nosniff',
       'X-AdClean-Cache': 'MISS',
-      'X-Yan-Ts-Offset': String(tsOffset)
+      'X-Yan-Ts-Offset': String(tsOffset),
+      'X-Yan-Mode': yanMode
     })
   });
 }
