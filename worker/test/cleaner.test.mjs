@@ -7,6 +7,7 @@ import {
   isAllowedTargetUrl
 } from '../src/cleaner.js';
 import worker, { extractYanMediaUrl, findMpegTsOffset } from '../src/index.js';
+import proberWorker from '../../prober/src/index.js';
 import {
   canonicalStreamKey,
   extractArchiveOrgId,
@@ -924,7 +925,7 @@ test('/nuvio-catalog/ wraps catalog.nuvio.tv manifest, proxies catalogs & movie 
   }
 });
 
-test('/yan.m3u8 emits direct RFC 8216 #EXT-X-BYTERANGE URLs when CDN supports 206 + consistent offset, and falls back to /seg.ts when offsets vary', async () => {
+test('/yan.m3u8 emits EXACT RFC 8216 #EXT-X-BYTERANGE lengths (Content-Length - offset) and falls back per-segment to /seg.ts when size is unknown or offsets vary', async () => {
   const makeFakePngTs = (offset) => {
     const buf = new Uint8Array(offset + 600);
     buf[0] = 0x89;
@@ -940,7 +941,7 @@ test('/yan.m3u8 emits direct RFC 8216 #EXT-X-BYTERANGE URLs when CDN supports 20
   const origFetch = globalThis.fetch;
   const env = { TMDB_API_KEY: 'unit-test-secret' };
   try {
-    // 1. Consistent 265-byte fake-PNG + HTTP 206 Content-Range -> direct-byterange mode (no /seg.ts proxy!)
+    // 1. Consistent 265-byte fake-PNG + HTTP 206 + exact HEAD Content-Lengths -> direct-byterange-exact!
     globalThis.fetch = async (url, init) => {
       const u = String(url);
       if (u.endsWith('/direct.m3u8')) {
@@ -960,6 +961,10 @@ test('/yan.m3u8 emits direct RFC 8216 #EXT-X-BYTERANGE URLs when CDN supports 20
         );
       }
       if (u.includes('tiktokcdn.com')) {
+        if (init?.method === 'HEAD') {
+          const cl = u.endsWith('seg0') ? 4651009 : u.endsWith('seg1') ? 8739069 : 4752717;
+          return new Response(null, { status: 200, headers: { 'Content-Length': String(cl) } });
+        }
         const range = init?.headers?.Range || '';
         if (range === 'bytes=0-4095') return new Response(seg265, { status: 206 });
         if (range.startsWith('bytes=265-')) {
@@ -978,11 +983,13 @@ test('/yan.m3u8 emits direct RFC 8216 #EXT-X-BYTERANGE URLs when CDN supports 20
     );
     assert.equal(directRes.status, 200);
     assert.equal(directRes.headers.get('X-Yan-Ts-Offset'), '265');
-    assert.equal(directRes.headers.get('X-Yan-Mode'), 'direct-byterange');
+    assert.equal(directRes.headers.get('X-Yan-Mode'), 'direct-byterange-exact');
+    assert.equal(directRes.headers.get('X-Yan-Exact-Count'), '3/3');
     const directText = await directRes.text();
     assert.ok(directText.includes('#EXT-X-VERSION:4'));
-    assert.ok(directText.includes('#EXT-X-BYTERANGE:67108864@265\nhttps://sf16-ads-format-sign.tiktokcdn.com/obj/seg0'));
-    assert.ok(directText.includes('#EXT-X-BYTERANGE:67108864@265\nhttps://sf16-ads-format-sign.tiktokcdn.com/obj/seg2'));
+    assert.ok(directText.includes('#EXT-X-BYTERANGE:4650744@265\nhttps://sf16-ads-format-sign.tiktokcdn.com/obj/seg0'));
+    assert.ok(directText.includes('#EXT-X-BYTERANGE:8738804@265\nhttps://sf16-ads-format-sign.tiktokcdn.com/obj/seg1'));
+    assert.ok(directText.includes('#EXT-X-BYTERANGE:4752452@265\nhttps://sf16-ads-format-sign.tiktokcdn.com/obj/seg2'));
     assert.equal(directText.includes('/seg.ts?'), false);
 
     // 2. Variable offset across segments -> safely falls back to /seg.ts proxy
@@ -1103,5 +1110,64 @@ test('HHDragon parsers (search, TM/Vietsub groups, trailer skip, grouped eps, su
   const y3 = canonicalStreamKey(`${WORKER_ORIGIN}/yan.m3u8?src=${encodeURIComponent('https://scontent-sin2-3-xx.streamrpt1.site/o1/a.m3u8')}&ref=https%3A%2F%2Fhhdragon.mom%2Fa`);
   assert.equal(y1, y2);
   assert.notEqual(y1, y3);
+});
+
+test('Companion vietstream-head-prober enforces X-Prober-Token, blocks SSRF, and resolves HEAD + Range 0-0 sizes', async () => {
+  const env = { PROBER_TOKEN: 'secret-prober-test' };
+
+  // 1. Rejects missing or wrong token with 403
+  const noTok = await proberWorker.fetch(
+    new Request('https://prober.local/head-batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ urls: ['https://m.defifa.com/a.png'] })
+    }),
+    env
+  );
+  assert.equal(noTok.status, 403);
+
+  // 2. Resolves HEAD Content-Length, falls back to Range 0-0 Content-Range, and returns 0 for blocked SSRF IP
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith('/head-ok.png') && init?.method === 'HEAD') {
+        return new Response(null, { status: 200, headers: { 'Content-Length': '4651009' } });
+      }
+      if (u.endsWith('/range-fallback.png')) {
+        if (init?.method === 'HEAD') return new Response(null, { status: 405 });
+        if (init?.headers?.Range === 'bytes=0-0') {
+          return new Response(new Uint8Array([0x89]), {
+            status: 206,
+            headers: { 'Content-Range': 'bytes 0-0/18257703' }
+          });
+        }
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    const res = await proberWorker.fetch(
+      new Request('https://prober.local/head-batch', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Prober-Token': 'secret-prober-test'
+        },
+        body: JSON.stringify({
+          urls: [
+            'https://m.defifa.com/head-ok.png',
+            'https://m.defifa.com/range-fallback.png',
+            'http://127.0.0.1/secret'
+          ]
+        })
+      }),
+      env
+    );
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.deepEqual(data.sizes, [4651009, 18257703, 0]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
 

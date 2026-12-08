@@ -9,3 +9,7 @@ mode = "smart"
 [[kv_namespaces]]
 binding = "PLAYLIST_CACHE"
 id = "5223c6fad73c4b39b0a2cdafe37f2ab3"
+
+[[services]]
+binding = "HEAD_PROBER"
+service = "vietstream-head-prober"

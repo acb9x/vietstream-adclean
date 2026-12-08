@@ -16,8 +16,11 @@ const DEFAULT_UA =
 const MAX_PLAYLIST_BYTES = 2 * 1024 * 1024;
 const KV_TTL_SECONDS = 24 * 60 * 60; // 24 hours auto-expiry
 const CLEAN_CACHE_TTL_SECONDS = 10 * 60; // 10 minutes cache for /clean.m3u8
-const YAN_CACHE_TTL_SECONDS = 5 * 60; // 5 minutes cache for /yan.m3u8
-const DIRECT_BYTERANGE_LEN = 67108864; // 64 MiB open-ended HLS byte-range (clamped cleanly by 206 EOF)
+const YAN_CACHE_TTL_SECONDS = 30 * 60; // 30 minutes cache for /yan.m3u8 (exact BYTERANGE playlist)
+const DIRECT_BYTERANGE_PROBE_LEN = 67108864; // Used only for 206 Range probe (never emitted to players!)
+const HEAD_PROBER_URL = 'https://vietstream-head-prober.vietstream-adclean.workers.dev/head-batch';
+const HEAD_BATCH_SIZE = 42;
+const MAX_HEAD_BATCHES = 24; // up to 1,008 segments (~100 min compilation)
 
 export function extractYanMediaUrl(html, playerUrl) {
   const text = String(html || '');
@@ -98,7 +101,7 @@ async function probeYanDirectByterange(segUrls, tsOffset) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
     try {
-      const endByte = tsOffset + DIRECT_BYTERANGE_LEN - 1;
+      const endByte = tsOffset + DIRECT_BYTERANGE_PROBE_LEN - 1;
       const res = await fetch(firstSeg, {
         method: 'GET',
         headers: { 'User-Agent': DEFAULT_UA, Range: `bytes=${tsOffset}-${endByte}` },
@@ -127,6 +130,87 @@ async function probeYanDirectByterange(segUrls, tsOffset) {
   return results.every(Boolean);
 }
 
+async function probeSingleHeadSize(segUrl) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4500);
+  try {
+    const res = await fetch(segUrl, {
+      method: 'HEAD',
+      headers: { 'User-Agent': DEFAULT_UA, Accept: '*/*' },
+      redirect: 'follow',
+      signal: controller.signal
+    });
+    if (res.ok) {
+      const cl = parseInt(res.headers.get('content-length') || '0', 10);
+      if (cl > 0) return cl;
+    }
+  } catch {
+    // ignore
+  } finally {
+    clearTimeout(timer);
+  }
+  return 0;
+}
+
+async function probeAllSegmentSizes(segUrls, env) {
+  if (!Array.isArray(segUrls) || !segUrls.length) return [];
+  const proberToken = String(env?.PROBER_TOKEN || '');
+  const proberUrl = String(env?.PROBER_URL || HEAD_PROBER_URL);
+
+  // Use companion head-prober worker via Service Binding (avoids Cloudflare 1042 same-account workers.dev block)
+  if ((env?.HEAD_PROBER || proberToken) && segUrls.length > 0 && segUrls.length <= HEAD_BATCH_SIZE * MAX_HEAD_BATCHES) {
+    const batches = [];
+    for (let i = 0; i < segUrls.length; i += HEAD_BATCH_SIZE) {
+      batches.push(segUrls.slice(i, i + HEAD_BATCH_SIZE));
+    }
+    const batchResults = await Promise.all(
+      batches.map(async (chunk) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 9000);
+        try {
+          const fetcher = env?.HEAD_PROBER ? env.HEAD_PROBER.fetch.bind(env.HEAD_PROBER) : fetch;
+          const res = await fetcher(proberUrl, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Prober-Token': proberToken
+            },
+            body: JSON.stringify({ urls: chunk }),
+            signal: controller.signal
+          });
+          if (!res.ok) return new Array(chunk.length).fill(0);
+          const data = await res.json();
+          if (Array.isArray(data?.sizes) && data.sizes.length === chunk.length) {
+            return data.sizes.map((n) => (Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0));
+          }
+          return new Array(chunk.length).fill(0);
+        } catch {
+          return new Array(chunk.length).fill(0);
+        } finally {
+          clearTimeout(timer);
+        }
+      })
+    );
+    return batchResults.flat();
+  }
+
+  // Fallback for small playlists (e.g. unit tests or <= 35 segments) without companion prober
+  if (segUrls.length <= 35) {
+    const out = new Array(segUrls.length).fill(0);
+    let cursor = 0;
+    async function runSlot() {
+      while (cursor < segUrls.length) {
+        const idx = cursor++;
+        out[idx] = await probeSingleHeadSize(segUrls[idx]);
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(6, segUrls.length) }, () => runSlot()));
+    return out;
+  }
+
+  return new Array(segUrls.length).fill(0);
+}
+
 async function handleYanPlaylist(reqUrl, env) {
   const srcUrl = reqUrl.searchParams.get('src') || '';
   const referer = reqUrl.searchParams.get('ref') || 'https://yanhh3d.you/';
@@ -135,15 +219,16 @@ async function handleYanPlaylist(reqUrl, env) {
   }
 
   let kvKey = null;
-  if (env?.PLAYLIST_CACHE) {
-    kvKey = `y2:${await sha256Hex(`${reqUrl.origin}|${srcUrl}`, 24)}`;
+  const bypassCache = reqUrl.searchParams.get('nocache') === '1';
+  if (env?.PLAYLIST_CACHE && !bypassCache) {
+    kvKey = `y3:${await sha256Hex(`${reqUrl.origin}|${srcUrl}`, 24)}`;
     const cached = await env.PLAYLIST_CACHE.get(kvKey);
     if (cached) {
       return new Response(cached, {
         status: 200,
         headers: corsHeaders({
           'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
-          'Cache-Control': 'public, max-age=180',
+          'Cache-Control': 'public, max-age=300',
           'X-Content-Type-Options': 'nosniff',
           'X-AdClean-Cache': 'HIT'
         })
@@ -197,16 +282,25 @@ async function handleYanPlaylist(reqUrl, env) {
   const firstSegAbs = allSegUrls[0] || null;
 
   const tsOffset = firstSegAbs ? await probeYanSegmentOffset(firstSegAbs, mediaOriginRef) : 0;
-  const useDirectByterange =
+  const canDirectByterange =
     tsOffset > 0 ? await probeYanDirectByterange(allSegUrls, tsOffset) : false;
+  // IMPORTANT: FFmpeg/libmpv hangs across segments if #EXT-X-BYTERANGE length exceeds actual file size.
+  // Always resolve exact Content-Length per segment and emit exact (Content-Length - tsOffset)@tsOffset!
+  const segSizes = canDirectByterange ? await probeAllSegmentSizes(allSegUrls, env) : [];
+  let exactCount = 0;
+  for (const sz of segSizes) {
+    if (sz > tsOffset) exactCount++;
+  }
+  const hasAnyExactByterange = exactCount > 0;
 
   const outLines = [];
   let hasVersionTag = false;
+  let segIdx = 0;
   for (const raw of lines) {
     const ln = raw.trim();
     if (!ln) continue;
     if (ln.startsWith('#')) {
-      if (useDirectByterange && /^#EXT-X-VERSION:/i.test(ln)) {
+      if (hasAnyExactByterange && /^#EXT-X-VERSION:/i.test(ln)) {
         hasVersionTag = true;
         const ver = parseInt(ln.split(':')[1] || '3', 10) || 3;
         outLines.push(`#EXT-X-VERSION:${Math.max(4, ver)}`);
@@ -220,8 +314,10 @@ async function handleYanPlaylist(reqUrl, env) {
       } catch {
         // keep
       }
-      if (useDirectByterange) {
-        outLines.push(`#EXT-X-BYTERANGE:${DIRECT_BYTERANGE_LEN}@${tsOffset}`);
+      const totalSize = segSizes[segIdx] || 0;
+      segIdx++;
+      if (canDirectByterange && totalSize > tsOffset) {
+        outLines.push(`#EXT-X-BYTERANGE:${totalSize - tsOffset}@${tsOffset}`);
         outLines.push(absSeg);
       } else if (tsOffset > 0 || /\.png(?:[?#]|$)/i.test(absSeg)) {
         const sig = await signSegUrl(absSeg, tsOffset, env);
@@ -233,17 +329,20 @@ async function handleYanPlaylist(reqUrl, env) {
       }
     }
   }
-  if (useDirectByterange && !hasVersionTag && outLines[0] === '#EXTM3U') {
+  if (hasAnyExactByterange && !hasVersionTag && outLines[0] === '#EXTM3U') {
     outLines.splice(1, 0, '#EXT-X-VERSION:4');
   }
 
-  const yanMode = useDirectByterange
-    ? 'direct-byterange'
+  const yanMode = hasAnyExactByterange
+    ? 'direct-byterange-exact'
     : tsOffset > 0
       ? 'proxy-seg'
       : 'direct-clean';
 
   const finalBody = outLines.join('\n') + '\n';
+  if (env?.PLAYLIST_CACHE && !kvKey) {
+    kvKey = `y3:${await sha256Hex(`${reqUrl.origin}|${srcUrl}`, 24)}`;
+  }
   if (env?.PLAYLIST_CACHE && kvKey) {
     await env.PLAYLIST_CACHE.put(kvKey, finalBody, { expirationTtl: YAN_CACHE_TTL_SECONDS });
   }
@@ -252,11 +351,12 @@ async function handleYanPlaylist(reqUrl, env) {
     status: 200,
     headers: corsHeaders({
       'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
-      'Cache-Control': 'public, max-age=180',
+      'Cache-Control': 'public, max-age=300',
       'X-Content-Type-Options': 'nosniff',
       'X-AdClean-Cache': 'MISS',
       'X-Yan-Ts-Offset': String(tsOffset),
-      'X-Yan-Mode': yanMode
+      'X-Yan-Mode': yanMode,
+      'X-Yan-Exact-Count': `${exactCount}/${allSegUrls.length}`
     })
   });
 }
