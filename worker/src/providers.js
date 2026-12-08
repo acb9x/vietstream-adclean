@@ -58,10 +58,10 @@ async function setCacheLayered(map, key, val, kv, kvKey, kvTtlS) {
 export function buildManifest() {
   return {
     id: 'org.acb9x.vietstream.adclean',
-    version: '1.7.0',
+    version: '1.8.0',
     name: 'Phim Việt',
     description:
-      'Nguồn phim Việt 100% Cloud cho cả PC, Điện thoại & Google TV (YanHH3D 4K, KKphim, HHTQ.net 1080p, HHHTQ Archive MP4, Phim4K) — khớp chuẩn nhiều mùa TMDB/IMDb/Kitsu, lọc sạch quảng cáo và tự nối tập liên tiếp.',
+      'Nguồn phim Việt 100% Cloud cho cả PC, Điện thoại & Google TV (YanHH3D 4K + Sv2 đa CDN, HHDragon 4K/FHD Thuyết Minh dự phòng, KKphim, HHTQ.net, HHHTQ, Phim4K) — tải trực tiếp BYTERANGE siêu tốc, khớp nhiều mùa TMDB/IMDb/Kitsu, lọc sạch QC và tự nối tập.',
     logo: 'https://raw.githubusercontent.com/acb9x/vietstream-adclean/main/nuvio-plugin/logo.svg',
     resources: ['stream'],
     types: ['movie', 'series'],
@@ -959,24 +959,275 @@ async function yanhh3dStreams(info, season, episode, origin, kv = null) {
 
   const out = [];
   for (const page of pages) {
-    const pickedTiers = new Set();
+    const tierCounts = new Map();
     for (const btn of page.btns) {
+      if (/\b(?:trailer|preview|tl)\b/i.test(String(btn.label || ''))) continue;
       const q = yanButtonQuality(btn.label);
-      if (pickedTiers.has(q)) continue;
-      pickedTiers.add(q);
+      if (q === 'HD') continue;
+      const count = (tierCounts.get(q) || 0) + 1;
+      if (count > 2) continue;
+      tierCounts.set(q, count);
+      const isBackup = count > 1;
       const playUrl = `${origin}/yan.m3u8?src=${encodeURIComponent(btn.url)}&ref=${encodeURIComponent(page.epUrl)}`;
       out.push({
-        name: `YanHH3D\n${q} · ${page.audio}`,
-        description: `${page.epLabel} • ${matched.name} (${btn.label})\n🛡️ Sạch QC · Tự nối tập`,
+        name: `${isBackup ? 'YanHH3D Sv2' : 'YanHH3D'}\n${q} · ${page.audio}`,
+        description: `${page.epLabel} • ${matched.name} (${btn.label}${isBackup ? ' · Dự phòng CDN' : ''})\n🛡️ Sạch QC · Tự nối tập`,
         url: playUrl,
         behaviorHints: {
-          bingeGroup: makeBingeGroup('YanHH3D', page.audio, q),
+          bingeGroup: makeBingeGroup(isBackup ? 'YanHH3D-Sv2' : 'YanHH3D', page.audio, q),
           notWebReady: true
         }
       });
     }
   }
   return out;
+}
+
+const HHDRAGON_ORIGIN = 'https://hhdragon.mom';
+
+export function parseHhDragonSearchResults(html) {
+  const items = [];
+  const seen = new Set();
+  const artRe = /<article\b[\s\S]*?<\/article>/gi;
+  let am;
+  while ((am = artRe.exec(String(html || '')))) {
+    const block = am[0];
+    let href = null;
+    let name = null;
+    const m1 = block.match(/<a\b[^>]*\bhref="(https?:\/\/hhdragon\.mom\/[^"]+)"[^>]*\btitle="([^"]+)"/i);
+    const m2 = block.match(/<a\b[^>]*\btitle="([^"]+)"[^>]*\bhref="(https?:\/\/hhdragon\.mom\/[^"]+)"/i);
+    if (m1) {
+      href = m1[1];
+      name = m1[2];
+    } else if (m2) {
+      name = m2[1];
+      href = m2[2];
+    }
+    if (!href || !name) continue;
+    let slug;
+    try {
+      slug = new URL(href).pathname.replace(/^\/+|\/+$/g, '');
+    } catch {
+      continue;
+    }
+    if (!slug || slug.includes('/') || seen.has(slug)) continue;
+    seen.add(slug);
+    items.push({ slug, name: name.trim(), originalName: name.trim(), year: null });
+  }
+  return items;
+}
+
+export function extractHhDragonEpisodeGroups(html) {
+  const groups = [];
+  const blockRe =
+    /<span[^>]*class="[^"]*halim-server-name[^"]*"[^>]*>([\s\S]*?)<\/span>[\s\S]*?<ul[^>]*class="[^"]*halim-list-eps[^"]*"[^>]*>([\s\S]*?)<\/ul>/gi;
+  let bm;
+  while ((bm = blockRe.exec(String(html || '')))) {
+    const serverLabel = bm[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const audio = detectAudio(serverLabel, 'Thuyết Minh');
+    const eps = [];
+    const seen = new Set();
+    const liRe = /<li\b[^>]*>([\s\S]*?)<\/li>/gi;
+    let lm;
+    while ((lm = liRe.exec(bm[2]))) {
+      const li = lm[0];
+      const numAttr = (li.match(/\bdata-number="([^"]*)"/i) || [])[1] || '';
+      const aM = li.match(/<a\b[^>]*\bhref="(https?:\/\/hhdragon\.mom\/xem-phim-[^"]+)"[^>]*>/i);
+      if (!aM) continue;
+      const url = aM[1];
+      if (seen.has(url)) continue;
+      const titleAttr = (li.match(/\btitle="([^"]*)"/i) || [])[1] || '';
+      const label = (numAttr || titleAttr || lm[1].replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
+      if (/\b(?:tl|trailer|preview)\b/i.test(label)) continue;
+      seen.add(url);
+      eps.push({ url, label });
+    }
+    if (eps.length) groups.push({ audio, eps });
+  }
+  return groups;
+}
+
+export function findHhDragonEpisodeLinks(htmlOrGroups, epNum, isMovie = false) {
+  const groups = Array.isArray(htmlOrGroups) ? htmlOrGroups : extractHhDragonEpisodeGroups(htmlOrGroups);
+  const out = [];
+  const seenAudio = new Set();
+  for (const g of groups) {
+    if (seenAudio.has(g.audio)) continue;
+    let exact = null;
+    let ranged = null;
+    let moviePick = null;
+    for (const ep of g.eps) {
+      const slugM = ep.url.match(/\/tap-([^/?#]+)/i);
+      const tail = (slugM ? slugM[1] : ep.label).toLowerCase();
+      if (isMovie) {
+        if (/^(?:full|movie|hd)(?:[-_]|$)/i.test(tail)) {
+          moviePick = { url: ep.url, audio: g.audio, epLabel: 'Full' };
+          break;
+        }
+        if (!moviePick) moviePick = { url: ep.url, audio: g.audio, epLabel: 'Full' };
+        continue;
+      }
+      const exactM = tail.match(/^0*(\d+)(?:-(?:end|full|v\d+))?$/);
+      if (exactM && parseInt(exactM[1], 10) === epNum) {
+        exact = { url: ep.url, audio: g.audio, epLabel: `Tập ${epNum}` };
+        break;
+      }
+      const rangeM = tail.match(/^0*(\d+)-0*(\d+)(?:-(?:end|full))?$/);
+      if (rangeM && !ranged) {
+        const start = parseInt(rangeM[1], 10);
+        const end = parseInt(rangeM[2], 10);
+        if (epNum >= start && epNum <= end) {
+          ranged = { url: ep.url, audio: g.audio, epLabel: `Tập ${start}-${end}` };
+        }
+      }
+    }
+    const chosen = isMovie ? moviePick : exact || ranged;
+    if (chosen) {
+      seenAudio.add(g.audio);
+      out.push(chosen);
+    }
+  }
+  return out;
+}
+
+export function extractHhDragonPlayerUrl(raw) {
+  const text = String(raw || '').replace(/\\\//g, '/');
+  // 1. halim_hls proxy URL wrapping a direct streamrpt master.m3u8?storage=drive
+  const hlsProxyM = text.match(/action=halim_hls&(?:amp;)?u=([^"'&\s<>]+)/i);
+  if (hlsProxyM) {
+    try {
+      const inner = decodeURIComponent(hlsProxyM[1]);
+      if (isYanPlayerHost(inner)) return inner;
+    } catch {
+      // ignore
+    }
+  }
+  // 2. Direct iframe/player URL on streamrpt1.site / streamrpt2.site
+  const m = text.match(/https?:\/\/[^"'\s<>\\]*(?:streamrpt2\.site|streamrpt1\.site|streamrpt\.xyz|rptcdn\.site)[^"'\s<>\\]*/i);
+  if (m && /\.m3u8(?:[?#]|$)|\/embed\//i.test(m[0])) {
+    return m[0];
+  }
+  return null;
+}
+
+export function parseHhDragonSubServers(html) {
+  const out = [];
+  const seen = new Set();
+  const re = /data-subsv-id="(\d+)"[^>]*>([\s\S]*?)<\/span>/gi;
+  let m;
+  while ((m = re.exec(String(html || '')))) {
+    const id = m[1];
+    if (seen.has(id)) continue;
+    const label = m[2].replace(/<[^>]+>/g, '').trim();
+    if (!label) continue;
+    if (!/^(?:4k|1080)/i.test(label)) continue;
+    seen.add(id);
+    out.push({ id, label });
+  }
+  return out;
+}
+
+async function hhdragonStreams(info, season, episode, origin, kv = null) {
+  const isSeries = info.mediaType === 'tv';
+  const headers = { 'User-Agent': UA, Referer: `${HHDRAGON_ORIGIN}/` };
+  const cacheKey = `hhdragon:${info.tmdbId || info.titles[0]}:${season}:${isSeries}`;
+  const kvKey = `d2:${cacheKey}`;
+  let cached = await getCacheLayered(detailCache, cacheKey, DETAIL_TTL_MS, kv, kvKey);
+
+  if (!cached) {
+    const pages = await Promise.all(
+      info.titles.slice(0, 2).map((t) =>
+        fetchText(`${HHDRAGON_ORIGIN}/?s=${encodeURIComponent(t)}`, headers, 6500)
+      )
+    );
+    const items = [];
+    for (const html of pages) {
+      if (html) items.push(...parseHhDragonSearchResults(html));
+    }
+    const cands = rankCandidates(items, info.titles, null, season, isSeries);
+    if (!cands.length) return [];
+    const matched = cands[0];
+    const detailHtml = await fetchText(`${HHDRAGON_ORIGIN}/${matched.slug}/`, headers, 6500);
+    if (!detailHtml) return [];
+    const groups = extractHhDragonEpisodeGroups(detailHtml);
+    if (!groups.length) return [];
+    cached = { matched, groups };
+    await setCacheLayered(detailCache, cacheKey, cached, kv, kvKey, KV_DETAIL_TTL_S);
+  }
+
+  const { matched, groups } = cached;
+  const epNum = isSeries ? parseInt(episode, 10) || 1 : 1;
+  const epLinks = findHhDragonEpisodeLinks(groups, epNum, !isSeries);
+  if (!epLinks.length) return [];
+
+  const resolvedPages = await Promise.all(
+    epLinks.map(async (ep) => {
+      const watchHtml = await fetchText(ep.url, headers, 6500);
+      if (!watchHtml) return [];
+      const btns = [];
+      const seenUrls = new Set();
+
+      const defUrl = extractHhDragonPlayerUrl(watchHtml);
+      if (defUrl && !seenUrls.has(defUrl)) {
+        seenUrls.add(defUrl);
+        btns.push({ url: defUrl, label: '1080' });
+      }
+
+      const postIdM = watchHtml.match(/"post_id"\s*:\s*(\d+)/);
+      const epSlugM = watchHtml.match(/"episode_slug"\s*:\s*"([^"]+)"/);
+      const svM = watchHtml.match(/"server"\s*:\s*"?(\d+)"?/);
+      const subsvs = parseHhDragonSubServers(watchHtml);
+
+      if (postIdM && epSlugM && subsvs.length) {
+        const postId = postIdM[1];
+        const epSlug = epSlugM[1];
+        const serverId = svM ? svM[1] : '0';
+        const subResults = await Promise.all(
+          subsvs.slice(0, 4).map(async (sv) => {
+            const ajaxUrl =
+              `${HHDRAGON_ORIGIN}/wp-admin/admin-ajax.php?action=halim_player` +
+              `&episode_slug=${encodeURIComponent(epSlug)}&server_id=${encodeURIComponent(serverId)}` +
+              `&subsv_id=${encodeURIComponent(sv.id)}&post_id=${encodeURIComponent(postId)}&custom_var=`;
+            const body = await fetchText(
+              ajaxUrl,
+              { 'User-Agent': UA, Referer: ep.url, 'X-Requested-With': 'XMLHttpRequest' },
+              5500
+            );
+            const url = extractHhDragonPlayerUrl(body);
+            return url ? { url, label: sv.label } : null;
+          })
+        );
+        for (const r of subResults) {
+          if (r && !seenUrls.has(r.url)) {
+            seenUrls.add(r.url);
+            btns.push(r);
+          }
+        }
+      }
+
+      btns.sort((a, b) => yanButtonRank(b) - yanButtonRank(a));
+      const picked = new Set();
+      const pageStreams = [];
+      for (const btn of btns) {
+        const q = yanButtonQuality(btn.label);
+        if (q === 'HD' || picked.has(q)) continue;
+        picked.add(q);
+        const playUrl = `${origin}/yan.m3u8?src=${encodeURIComponent(btn.url)}&ref=${encodeURIComponent(ep.url)}`;
+        pageStreams.push({
+          name: `HHDragon\n${q} · ${ep.audio}`,
+          description: `${ep.epLabel} • ${matched.name} (${btn.label} · Dự phòng)\n🛡️ Sạch QC · Tự nối tập`,
+          url: playUrl,
+          behaviorHints: {
+            bingeGroup: makeBingeGroup('HHDragon', ep.audio, q),
+            notWebReady: true
+          }
+        });
+      }
+      return pageStreams;
+    })
+  );
+
+  return resolvedPages.flat();
 }
 
 const HHTQ_NET_ORIGIN = 'https://hoathinhtrungquoc.net';
@@ -1344,6 +1595,9 @@ export function canonicalStreamKey(rawUrl) {
     if (u.pathname === '/clean.m3u8' && u.searchParams.has('url')) {
       return `hls:${u.searchParams.get('url')}`;
     }
+    if (u.pathname === '/yan.m3u8' && u.searchParams.has('src')) {
+      return `yan:${u.searchParams.get('src')}`;
+    }
   } catch {
     // ignore
   }
@@ -1357,7 +1611,10 @@ export async function getStremioStreams(stremioType, rawId, origin, tmdbApiKey =
 
   const runDonghua = info.isAnimation !== false;
   const tasks = [];
-  if (runDonghua) tasks.push(yanhh3dStreams(info, parsed.season, parsed.episode, origin, kv));
+  if (runDonghua) {
+    tasks.push(yanhh3dStreams(info, parsed.season, parsed.episode, origin, kv));
+    tasks.push(hhdragonStreams(info, parsed.season, parsed.episode, origin, kv));
+  }
   tasks.push(kkphimStreams(info, parsed.season, parsed.episode, origin, kv));
   if (runDonghua) {
     tasks.push(hoathinhtqStreams(info, parsed.season, parsed.episode, origin, kv));

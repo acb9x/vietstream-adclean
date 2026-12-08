@@ -10,11 +10,16 @@ import worker, { extractYanMediaUrl, findMpegTsOffset } from '../src/index.js';
 import {
   canonicalStreamKey,
   extractArchiveOrgId,
+  extractHhDragonEpisodeGroups,
+  extractHhDragonPlayerUrl,
   extractHhhtqPlayerUrl,
   extractHhtqNetMediaUrl,
+  findHhDragonEpisodeLinks,
   findHhhtqTeamEpisodeLinks,
   findHhtqNetEpisodeLinks,
   findYanFallbackEpisodeLink,
+  parseHhDragonSearchResults,
+  parseHhDragonSubServers,
   parseHhhtqTeamSearchResults,
   parseHhtqNetSearchResults,
   parseStremioId,
@@ -1020,5 +1025,83 @@ test('/yan.m3u8 emits direct RFC 8216 #EXT-X-BYTERANGE URLs when CDN supports 20
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test('HHDragon parsers (search, TM/Vietsub groups, trailer skip, grouped eps, subsv & halim_hls unwrap) and yan canonical dedup work cleanly', () => {
+  // 1. Search parser ignores non-article noise
+  const searchHtml = `
+    <div class="sidebar"><a href="https://hhdragon.mom/phim-rac/" title="Phim Rác"></a></div>
+    <article class="item"><a href="https://hhdragon.mom/tien-nghich/" title="Tiên Nghịch"></a></article>
+    <article class="item"><a href="https://hhdragon.mom/the-gioi-hoan-my-thuyet-minh-tieng-viet/" title="Thế Giới Hoàn Mỹ"></a></article>
+  `;
+  const items = parseHhDragonSearchResults(searchHtml);
+  assert.equal(items.length, 2);
+  assert.equal(items[0].slug, 'tien-nghich');
+  assert.equal(items[1].slug, 'the-gioi-hoan-my-thuyet-minh-tieng-viet');
+
+  // 2. Episode groups skip trailers ("171 TL") and resolve exact + grouped episodes
+  const detailHtml = `
+    <div class="halim-server">
+      <span class="halim-server-name"><i class="hl-server"></i> Thuyết Minh</span>
+      <ul class="halim-list-eps">
+        <li class="halim-episode" data-number="171 tl"><a href="https://hhdragon.mom/xem-phim-tien-nghich/tap-171/" title="171 TL">171 TL</a></li>
+        <li class="halim-episode" data-number="76"><a href="https://hhdragon.mom/xem-phim-tien-nghich/tap-76/" title="76">76</a></li>
+        <li class="halim-episode" data-number="1-5"><a href="https://hhdragon.mom/xem-phim-tien-nghich/tap-1-5/" title="1-5">1-5</a></li>
+      </ul>
+    </div>
+    <div class="halim-server">
+      <span class="halim-server-name"><i class="hl-server"></i> Vietsub</span>
+      <ul class="halim-list-eps">
+        <li class="halim-episode" data-number="76"><a href="https://hhdragon.mom/xem-phim-tien-nghich/tap-76/sv-1/" title="76">76</a></li>
+        <li class="halim-episode" data-number="3"><a href="https://hhdragon.mom/xem-phim-tien-nghich/tap-3/sv-1/" title="3">3</a></li>
+      </ul>
+    </div>
+  `;
+  const groups = extractHhDragonEpisodeGroups(detailHtml);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].audio, 'Thuyết Minh');
+  assert.equal(groups[0].eps.length, 2); // 171 TL filtered out!
+
+  const ep76 = findHhDragonEpisodeLinks(groups, 76, false);
+  assert.equal(ep76.length, 2);
+  assert.equal(ep76[0].url, 'https://hhdragon.mom/xem-phim-tien-nghich/tap-76/');
+  assert.equal(ep76[1].url, 'https://hhdragon.mom/xem-phim-tien-nghich/tap-76/sv-1/');
+
+  const ep3 = findHhDragonEpisodeLinks(groups, 3, false);
+  assert.equal(ep3[0].epLabel, 'Tập 1-5');
+  assert.equal(ep3[1].epLabel, 'Tập 3');
+
+  // 3. Sub-server parser keeps 4K/1080 and skips HD/Link10
+  const watchHtml = `
+    <span data-subsv-id="0"><i></i> HD</span>
+    <span data-subsv-id="1"><i></i> 1080+</span>
+    <span data-subsv-id="2"><i></i> 4K</span>
+    <span data-subsv-id="3"><i></i> 4K-</span>
+    <span data-subsv-id="4"><i></i> Link10</span>
+  `;
+  assert.deepEqual(parseHhDragonSubServers(watchHtml), [
+    { id: '1', label: '1080+' },
+    { id: '2', label: '4K' },
+    { id: '3', label: '4K-' }
+  ]);
+
+  // 4. Player URL extractor unwraps halim_hls & extracts streamrpt1 iframe
+  const halimHlsResp = `sources: [{"file":"https:\\/\\/hhdragon.mom\\/wp-admin\\/admin-ajax.php?action=halim_hls&u=https%3A%2F%2Fscontent-sin2-4-xx.streamrpt1.site%2Ffile%2F1da22ee1%2Fmaster.m3u8%3Fstorage%3Ddrive&s=abc"}]`;
+  assert.equal(
+    extractHhDragonPlayerUrl(halimHlsResp),
+    'https://scontent-sin2-4-xx.streamrpt1.site/file/1da22ee1/master.m3u8?storage=drive'
+  );
+  const iframeResp = `<iframe src="https://scontent-sin2-3-xx.streamrpt1.site/o1/v/t2/f2/m366/2c2d.m3u8"></iframe>`;
+  assert.equal(
+    extractHhDragonPlayerUrl(iframeResp),
+    'https://scontent-sin2-3-xx.streamrpt1.site/o1/v/t2/f2/m366/2c2d.m3u8'
+  );
+
+  // 5. Canonical stream key merges identical /yan.m3u8 src regardless of ref, but preserves streamrpt1 vs streamrpt2
+  const y1 = canonicalStreamKey(`${WORKER_ORIGIN}/yan.m3u8?src=${encodeURIComponent('https://scontent-sin2-9-xx.streamrpt2.site/o2/a.m3u8')}&ref=https%3A%2F%2Fyanhh3d.you%2Fa`);
+  const y2 = canonicalStreamKey(`${WORKER_ORIGIN}/yan.m3u8?src=${encodeURIComponent('https://scontent-sin2-9-xx.streamrpt2.site/o2/a.m3u8')}&ref=https%3A%2F%2Fhhdragon.mom%2Fa`);
+  const y3 = canonicalStreamKey(`${WORKER_ORIGIN}/yan.m3u8?src=${encodeURIComponent('https://scontent-sin2-3-xx.streamrpt1.site/o1/a.m3u8')}&ref=https%3A%2F%2Fhhdragon.mom%2Fa`);
+  assert.equal(y1, y2);
+  assert.notEqual(y1, y3);
 });
 
