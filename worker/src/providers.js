@@ -827,12 +827,25 @@ function yanButtonQuality(label) {
   return 'HD';
 }
 
+function matchSuffixedEpisodeTail(tail, epNum) {
+  // Exact numeric (e.g. "19") or suffixed single episode (e.g. "19-ova", "20ova", "22-p2", "189-fix", "19-end", "19-remake")
+  // Excludes ranges ("19-25") and trailer/preview tags ("171-tl", "171-trailer").
+  const pureM = tail.match(/^0*(\d+)$/);
+  if (pureM && parseInt(pureM[1], 10) === epNum) return { exact: true, suffix: '' };
+  const sufM = tail.match(/^0*(\d+)(?:-([a-z][a-z0-9-]*)|([a-z][a-z0-9]*))$/);
+  if (!sufM || parseInt(sufM[1], 10) !== epNum) return null;
+  const suffix = (sufM[2] || sufM[3] || '').toLowerCase();
+  if (/^(?:tl|trailer|preview)(?:-|\d|$)/i.test(suffix)) return null;
+  return { exact: false, suffix };
+}
+
 export function findYanFallbackEpisodeLink(html, slug, epNum, isVietsub, isMovie = false) {
   const escapedSlug = String(slug || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   if (!escapedSlug) return null;
   const prefix = isVietsub ? `/sever2/${escapedSlug}/` : `/${escapedSlug}/`;
   const re = new RegExp(`href="(https?://[^"]+${escapedSlug}/tap-[^"#?]+|${isVietsub ? '/sever2' : ''}/${escapedSlug}/tap-[^"#?]+)"`, 'gi');
   const seen = new Set();
+  let suffixedMatch = null;
   let rangeMatch = null;
   let movieMatch = null;
   let m;
@@ -858,11 +871,15 @@ export function findYanFallbackEpisodeLink(html, slug, epNum, isVietsub, isMovie
       }
       continue;
     }
-    const exactM = tail.match(/^tap-0*(\d+)(?:-(?:end|full|v\d+))?$/);
-    if (exactM && parseInt(exactM[1], 10) === epNum) {
-      return { url: raw, label: `Tập ${epNum}` };
+    if (!tail.startsWith('tap-')) continue;
+    const epTail = tail.slice(4);
+    const matched = matchSuffixedEpisodeTail(epTail, epNum);
+    if (matched) {
+      if (matched.exact) return { url: raw, label: `Tập ${epNum}` };
+      if (!suffixedMatch) suffixedMatch = { url: raw, label: `Tập ${epNum}` };
+      continue;
     }
-    const rangeM = tail.match(/^tap-0*(\d+)-0*(\d+)(?:-(?:end|full))?$/);
+    const rangeM = epTail.match(/^0*(\d+)-0*(\d+)(?:-(?:end|full|ova|p\d+|fix|remake))?$/);
     if (rangeM) {
       const start = parseInt(rangeM[1], 10);
       const end = parseInt(rangeM[2], 10);
@@ -871,7 +888,7 @@ export function findYanFallbackEpisodeLink(html, slug, epNum, isVietsub, isMovie
       }
     }
   }
-  return movieMatch || rangeMatch || null;
+  return movieMatch || suffixedMatch || rangeMatch || null;
 }
 
 async function yanhh3dStreams(info, season, episode, origin, kv = null) {
@@ -930,12 +947,19 @@ async function yanhh3dStreams(info, season, episode, origin, kv = null) {
     })
   );
 
-  // Fallback for grouped compilation episodes (e.g. /tap-1-5, /tap-6-10, /tap-01-05, /tap-1-10) or /tap-movie
+  // Fallback for grouped compilation episodes (e.g. /tap-1-5) or suffixed episodes (/tap-19-ova, /tap-20ova, /tap-22-p2)
   const missing = pages.filter((p) => !p.btns.length);
   if (missing.length) {
     let listHtml = pages.find((p) => p.html)?.html || '';
     if (!listHtml) {
-      listHtml = (await fetchText(`${root}/${matched.slug}`, { 'User-Agent': UA, Referer: `${root}/` }, 5500)) || '';
+      const overviewHtml =
+        (await fetchText(`${root}/${matched.slug}`, { 'User-Agent': UA, Referer: `${root}/` }, 5500)) || '';
+      // Series overview only links the latest episode; follow it 1 hop to read the full episode list if needed
+      const esc = matched.slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const anyEpM = overviewHtml.match(new RegExp(`href="(https?://[^"]+${esc}/tap-[^"#?]+|/${esc}/tap-[^"#?]+)"`, 'i'));
+      listHtml = anyEpM
+        ? (await fetchText(new URL(anyEpM[1], root).href, { 'User-Agent': UA, Referer: `${root}/` }, 5500)) || overviewHtml
+        : overviewHtml;
     }
     if (listHtml) {
       await Promise.all(
@@ -1054,6 +1078,7 @@ export function findHhDragonEpisodeLinks(htmlOrGroups, epNum, isMovie = false) {
   for (const g of groups) {
     if (seenAudio.has(g.audio)) continue;
     let exact = null;
+    let suffixed = null;
     let ranged = null;
     let moviePick = null;
     for (const ep of g.eps) {
@@ -1067,12 +1092,16 @@ export function findHhDragonEpisodeLinks(htmlOrGroups, epNum, isMovie = false) {
         if (!moviePick) moviePick = { url: ep.url, audio: g.audio, epLabel: 'Full' };
         continue;
       }
-      const exactM = tail.match(/^0*(\d+)(?:-(?:end|full|v\d+))?$/);
-      if (exactM && parseInt(exactM[1], 10) === epNum) {
-        exact = { url: ep.url, audio: g.audio, epLabel: `Tập ${epNum}` };
-        break;
+      const matched = matchSuffixedEpisodeTail(tail, epNum);
+      if (matched) {
+        if (matched.exact) {
+          exact = { url: ep.url, audio: g.audio, epLabel: `Tập ${epNum}` };
+          break;
+        }
+        if (!suffixed) suffixed = { url: ep.url, audio: g.audio, epLabel: `Tập ${epNum}` };
+        continue;
       }
-      const rangeM = tail.match(/^0*(\d+)-0*(\d+)(?:-(?:end|full))?$/);
+      const rangeM = tail.match(/^0*(\d+)-0*(\d+)(?:-(?:end|full|ova|p\d+|fix|remake))?$/);
       if (rangeM && !ranged) {
         const start = parseInt(rangeM[1], 10);
         const end = parseInt(rangeM[2], 10);
@@ -1081,7 +1110,7 @@ export function findHhDragonEpisodeLinks(htmlOrGroups, epNum, isMovie = false) {
         }
       }
     }
-    const chosen = isMovie ? moviePick : exact || ranged;
+    const chosen = isMovie ? moviePick : exact || suffixed || ranged;
     if (chosen) {
       seenAudio.add(g.audio);
       out.push(chosen);

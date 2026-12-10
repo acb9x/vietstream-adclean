@@ -539,6 +539,32 @@ test('YanHH3D parsers, all 3 player extractors, MPEG-TS offset detection, and si
     url: 'https://yanhh3d.you/dau-la-dai-luc/tap-movie',
     label: 'Full'
   });
+
+  // 7. Suffixed single episodes (OVA, Part 2/3/4, Fix) match while trailers (-tl) are rejected
+  const pnttHtml = `
+    <a href="https://yanhh3d.you/pham-nhan-tu-tien/tap-19-ova">19 OVA</a>
+    <a href="https://yanhh3d.you/pham-nhan-tu-tien/tap-20ova">20 OVA</a>
+    <a href="https://yanhh3d.you/pham-nhan-tu-tien/tap-22-p2">22 P2</a>
+    <a href="https://yanhh3d.you/pham-nhan-tu-tien/tap-189-fix">189 Fix</a>
+    <a href="https://yanhh3d.you/pham-nhan-tu-tien/tap-205-tl">205 TL</a>
+  `;
+  assert.deepEqual(findYanFallbackEpisodeLink(pnttHtml, 'pham-nhan-tu-tien', 19, false, false), {
+    url: 'https://yanhh3d.you/pham-nhan-tu-tien/tap-19-ova',
+    label: 'Tập 19'
+  });
+  assert.deepEqual(findYanFallbackEpisodeLink(pnttHtml, 'pham-nhan-tu-tien', 20, false, false), {
+    url: 'https://yanhh3d.you/pham-nhan-tu-tien/tap-20ova',
+    label: 'Tập 20'
+  });
+  assert.deepEqual(findYanFallbackEpisodeLink(pnttHtml, 'pham-nhan-tu-tien', 22, false, false), {
+    url: 'https://yanhh3d.you/pham-nhan-tu-tien/tap-22-p2',
+    label: 'Tập 22'
+  });
+  assert.deepEqual(findYanFallbackEpisodeLink(pnttHtml, 'pham-nhan-tu-tien', 189, false, false), {
+    url: 'https://yanhh3d.you/pham-nhan-tu-tien/tap-189-fix',
+    label: 'Tập 189'
+  });
+  assert.equal(findYanFallbackEpisodeLink(pnttHtml, 'pham-nhan-tu-tien', 205, false, false), null);
 });
 
 test('HoathinhTrungQuoc.net & HHHTQ.team parsers and canonical dedup work cleanly', () => {
@@ -1053,6 +1079,8 @@ test('HHDragon parsers (search, TM/Vietsub groups, trailer skip, grouped eps, su
       <ul class="halim-list-eps">
         <li class="halim-episode" data-number="171 tl"><a href="https://hhdragon.mom/xem-phim-tien-nghich/tap-171/" title="171 TL">171 TL</a></li>
         <li class="halim-episode" data-number="76"><a href="https://hhdragon.mom/xem-phim-tien-nghich/tap-76/" title="76">76</a></li>
+        <li class="halim-episode" data-number="19 ova"><a href="https://hhdragon.mom/xem-phim-tien-nghich/tap-19-ova/" title="19 OVA">19 OVA</a></li>
+        <li class="halim-episode" data-number="20 ova"><a href="https://hhdragon.mom/xem-phim-tien-nghich/tap-20ova/" title="20 OVA">20 OVA</a></li>
         <li class="halim-episode" data-number="1-5"><a href="https://hhdragon.mom/xem-phim-tien-nghich/tap-1-5/" title="1-5">1-5</a></li>
       </ul>
     </div>
@@ -1067,7 +1095,12 @@ test('HHDragon parsers (search, TM/Vietsub groups, trailer skip, grouped eps, su
   const groups = extractHhDragonEpisodeGroups(detailHtml);
   assert.equal(groups.length, 2);
   assert.equal(groups[0].audio, 'Thuyết Minh');
-  assert.equal(groups[0].eps.length, 2); // 171 TL filtered out!
+  assert.equal(groups[0].eps.length, 4); // 171 TL filtered out!
+
+  const ep19 = findHhDragonEpisodeLinks(groups, 19, false);
+  assert.equal(ep19[0].url, 'https://hhdragon.mom/xem-phim-tien-nghich/tap-19-ova/');
+  const ep20 = findHhDragonEpisodeLinks(groups, 20, false);
+  assert.equal(ep20[0].url, 'https://hhdragon.mom/xem-phim-tien-nghich/tap-20ova/');
 
   const ep76 = findHhDragonEpisodeLinks(groups, 76, false);
   assert.equal(ep76.length, 2);
