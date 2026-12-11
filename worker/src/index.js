@@ -970,7 +970,7 @@ async function resolveAndCacheStreams(type, rawId, origin, env, ctx, { bypassCac
   const cacheKey = new Request(`${origin}/stream/${type}/${encodeURIComponent(canonicalId)}.json`, {
     method: 'GET'
   });
-  const kvKey = `s3:${type}:${canonicalId}`;
+  const kvKey = `s4:${type}:${canonicalId}`;
 
   if (edgeCache && !bypassCache && !isPrefetch) {
     try {

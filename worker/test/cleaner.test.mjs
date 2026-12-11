@@ -15,16 +15,19 @@ import worker, {
 import proberWorker from '../../prober/src/index.js';
 import {
   canonicalStreamKey,
+  computeAbsoluteEpisode,
   computeNextEpisodeId,
   extractArchiveOrgId,
   extractHhDragonEpisodeGroups,
   extractHhDragonPlayerUrl,
   extractHhhtqPlayerUrl,
   extractHhtqNetMediaUrl,
+  extractYanMaxEpisode,
   findHhDragonEpisodeLinks,
   findHhhtqTeamEpisodeLinks,
   findHhtqNetEpisodeLinks,
   findYanFallbackEpisodeLink,
+  isYanTrailerPage,
   parseHhDragonSearchResults,
   parseHhDragonSubServers,
   parseHhhtqTeamSearchResults,
@@ -33,9 +36,12 @@ import {
   parseYanButtons,
   parseYanSearchResults,
   pickArchiveMp4,
+  resolveEffectiveEpisode,
   scoreItem,
+  seasonRangeMarker,
   stripSeasonSuffix
 } from '../src/providers.js';
+import { extendSeriesVideosWithMaxEp } from '../src/metafix.js';
 
 const WORKER_ORIGIN = 'https://vietstream-adclean.example.workers.dev';
 const MASTER_URL = 'https://s6.kkphimplayer6.com/20250527/FdiIoih4/index.m3u8';
@@ -1275,14 +1281,14 @@ test('Background ctx.waitUntil pre-warms next episode /stream and exact bingeGro
     })
   );
   kvStore.set(
-    'd2:yanhh3d:999999:1:true',
+    'd3:yanhh3d:999999:1:true',
     JSON.stringify({ slug: 'pham-nhan-tu-tien', name: 'Phàm Nhân Tu Tiên', root: 'https://yanhh3d.you' })
   );
   for (const p of ['hhdragon:999999:1:true', 'hhtqnet:999999:1:true', 'hhhtqteam:999999:1:true']) {
-    kvStore.set(`d2:${p}`, JSON.stringify({ __notFound: true }));
+    kvStore.set(`d3:${p}`, JSON.stringify({ __notFound: true }));
   }
   for (const p of ['kkphim:999999:2020:1:true', 'phim4k:999999:2020:1:true']) {
-    kvStore.set(`d2:${p}`, JSON.stringify({ __notFound: true }));
+    kvStore.set(`d3:${p}`, JSON.stringify({ __notFound: true }));
   }
 
   const makeFakePngTs = (offset) => {
@@ -1360,9 +1366,9 @@ test('Background ctx.waitUntil pre-warms next episode /stream and exact bingeGro
     await Promise.all(bgTasks.splice(0));
 
     // Verify Ep 47 & Ep 48 /stream are in KV, and Ep 49 was NOT cascaded
-    assert.ok(kvStore.has('s3:series:tt9999999:1:47'));
-    assert.ok(kvStore.has('s3:series:tt9999999:1:48'));
-    assert.equal(kvStore.has('s3:series:tt9999999:1:49'), false);
+    assert.ok(kvStore.has('s4:series:tt9999999:1:47'));
+    assert.ok(kvStore.has('s4:series:tt9999999:1:48'));
+    assert.equal(kvStore.has('s4:series:tt9999999:1:49'), false);
 
     // 2. User plays Ep 47 /yan.m3u8 -> INSTANT KV HIT (pre-warmed in step 1!) & triggers Ep 48 /yan.m3u8 warm
     const fetchesBeforePlay47 = fetchedUrls.length;
@@ -1390,5 +1396,69 @@ test('Background ctx.waitUntil pre-warms next episode /stream and exact bingeGro
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test('v1.10.0 multi-season continuous episode translation prevents wrap-to-Ep1, skips TL trailers, penalizes OVAs, and auto-extends stale catalogs', () => {
+  // 1. Season -> continuous absolute episode calculation
+  const pnttSeasons = { 1: 17, 2: 25, 3: 14, 4: 12, 5: 52, 6: 28 };
+  assert.equal(computeAbsoluteEpisode(1, 5, pnttSeasons), 5);
+  assert.equal(computeAbsoluteEpisode(2, 1, pnttSeasons), 18);
+  assert.equal(computeAbsoluteEpisode(2, 4, pnttSeasons), 21);
+  assert.equal(computeAbsoluteEpisode(6, 1, pnttSeasons), 121);
+  assert.equal(computeAbsoluteEpisode(2, 1, null), 1);
+
+  // Continuous single-slug site uses absolute episode; separate-season site keeps relative episode; combined Phần 5-6 offsets from S5
+  assert.equal(resolveEffectiveEpisode({ name: 'Phàm Nhân Tu Tiên' }, 2, 1, pnttSeasons), 18);
+  assert.equal(resolveEffectiveEpisode({ name: 'Phàm Nhân Tu Tiên' }, 6, 1, pnttSeasons), 121);
+  assert.equal(resolveEffectiveEpisode({ name: 'Phàm Nhân Tu Tiên (Phần 2)' }, 2, 1, pnttSeasons), 1);
+  assert.deepEqual(seasonRangeMarker({ name: 'Đấu Phá Thương Khung Phần 5-6' }), { start: 5, end: 6 });
+  assert.equal(
+    resolveEffectiveEpisode({ name: 'Đấu Phá Thương Khung Phần 5-6' }, 5, 1, { 1: 12, 2: 12, 3: 12, 4: 24, 5: 52 }),
+    1
+  );
+  assert.equal(
+    resolveEffectiveEpisode({ name: 'Đấu Phá Thương Khung Phần 5-6' }, 6, 1, { 1: 12, 2: 12, 3: 12, 4: 24, 5: 52 }),
+    53
+  );
+
+  // 2. OVA / Movie spinoff penalized when querying a series
+  const ovaScore = scoreItem(
+    { name: 'Đấu Phá Thương Khung OVA: Song Đế Chi Chiến', originalName: 'Đấu Phá Thương Khung OVA: Song Đế Chi Chiến' },
+    ['Đấu Phá Thương Khung'],
+    null,
+    2,
+    true
+  );
+  assert.ok(ovaScore < 10, `Expected OVA spinoff to score < 10 for series query, got ${ovaScore}`);
+
+  // 3. Trailer detection & YanHH3D max episode extraction
+  assert.equal(isYanTrailerPage('<title>Tiên Nghịch Tập 171 TL Thuyết Minh</title>'), true);
+  assert.equal(isYanTrailerPage('<title>Tiên Nghịch Tập 170 Thuyết Minh</title>'), false);
+  const overviewHtml = `
+    <a href="https://yanhh3d.you/tien-nghich/tap-171">Tập 171 TL</a>
+    <a href="https://yanhh3d.you/tien-nghich/tap-170">Tập 170</a>
+    <a href="https://yanhh3d.you/tien-nghich/tap-121-130">Tập 121-130</a>
+  `;
+  assert.equal(extractYanMaxEpisode(overviewHtml, 'tien-nghich'), 170);
+
+  // 4. MetaFix extendSeriesVideosWithMaxEp extends stale 130-ep catalog to 135 & un-blocks wrongly future-dated aired episodes
+  const staleVideos = [
+    { id: 'tt27432264:1:129', season: 1, episode: 129, title: 'Episode 129', released: '2026-02-22T00:00:00.000Z' },
+    { id: 'tt27432264:1:130', season: 1, episode: 130, title: 'Episode 130', released: '2026-12-25T00:00:00.000Z', available: false }
+  ];
+  const ext = extendSeriesVideosWithMaxEp(staleVideos, 'tt27432264', 133, '2026-12-11');
+  assert.equal(ext.changed, true);
+  assert.equal(ext.videos.length, 5);
+  assert.equal(ext.videos[1].released, '2026-12-11T00:00:00.000Z');
+  assert.equal(ext.videos[1].available, true);
+  assert.equal(ext.videos[2].id, 'tt27432264:1:131');
+  assert.equal(ext.videos[4].id, 'tt27432264:1:133');
+
+  // Multi-season shows are NOT modified by single-season auto-extender
+  const multiSeason = [
+    { id: 'tt12409194:1:12', season: 1, episode: 12 },
+    { id: 'tt12409194:2:1', season: 2, episode: 1 }
+  ];
+  assert.equal(extendSeriesVideosWithMaxEp(multiSeason, 'tt12409194', 200, '2026-12-11').changed, false);
 });
 

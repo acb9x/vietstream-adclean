@@ -1,9 +1,12 @@
+import { lookupYanMaxEpisodeForSeries } from './providers.js';
+
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const NUVIO_CATALOG_ORIGIN = 'https://catalog.nuvio.tv';
 const CINEMETA_ORIGIN = 'https://v3-cinemeta.strem.io';
 const TMDB_API_ORIGIN = 'https://api.themoviedb.org/3';
 const KV_IDMAP_TTL_S = 7 * 24 * 60 * 60;
+const KV_VNMAX_TTL_S = 60 * 60; // 60 minutes cache for live YanHH3D max episode check
 
 export function buildMetaFixManifest() {
   return {
@@ -228,6 +231,142 @@ async function buildDirectTmdbSeriesMeta(tmdbId, canonicalId, tmdbKey, baseMeta)
   };
 }
 
+export function extendSeriesVideosWithMaxEp(videos, canonicalId, vnMaxEp, todayIso = new Date().toISOString().slice(0, 10)) {
+  if (!Array.isArray(videos) || !videos.length || !canonicalId) return { videos, changed: false };
+  const targetMax = parseInt(vnMaxEp, 10) || 0;
+  if (targetMax <= 0) return { videos, changed: false };
+
+  const mainSeasons = new Set();
+  let maxEp = 0;
+  let seasonPoster;
+  for (const v of videos) {
+    const sn = Number.isInteger(v?.season) ? v.season : parseInt(v?.season, 10);
+    const ep = Number.isInteger(v?.episode) ? v.episode : parseInt(v?.episode, 10);
+    if (Number.isFinite(sn) && sn > 0) {
+      mainSeasons.add(sn);
+      if (sn === 1 && Number.isFinite(ep) && ep > maxEp) maxEp = ep;
+      if (sn === 1 && !seasonPoster && v?.seasonPoster) seasonPoster = v.seasonPoster;
+    }
+  }
+
+  // Only extend / un-block continuous single-season (Season 1) series so multi-season numbering is never distorted
+  if (mainSeasons.size !== 1 || !mainSeasons.has(1)) {
+    return { videos, changed: false };
+  }
+
+  const releasedIso = `${todayIso}T00:00:00.000Z`;
+  let changed = false;
+  const out = videos.map((v) => {
+    const sn = Number.isInteger(v?.season) ? v.season : parseInt(v?.season, 10);
+    const ep = Number.isInteger(v?.episode) ? v.episode : parseInt(v?.episode, 10);
+    if (sn === 1 && Number.isFinite(ep) && ep >= 1 && ep <= targetMax) {
+      const relDate = typeof v.released === 'string' ? v.released.slice(0, 10) : '';
+      if (!relDate || relDate > todayIso || v.available === false) {
+        changed = true;
+        return {
+          ...v,
+          available: true,
+          released: releasedIso
+        };
+      }
+    }
+    return v;
+  });
+
+  if (targetMax > maxEp) {
+    const cappedMax = Math.min(targetMax, maxEp + 200);
+    for (let ep = maxEp + 1; ep <= cappedMax; ep++) {
+      const item = {
+        id: `${canonicalId}:1:${ep}`,
+        title: `Tập ${ep}`,
+        season: 1,
+        episode: ep,
+        available: true,
+        released: releasedIso
+      };
+      if (seasonPoster) item.seasonPoster = seasonPoster;
+      out.push(item);
+      changed = true;
+    }
+  }
+
+  return { videos: out, changed };
+}
+
+function isEligibleForVnMaxSync(meta) {
+  if (!meta || !Array.isArray(meta.videos) || meta.videos.length < 20) return false;
+  const mainSeasons = new Set();
+  for (const v of meta.videos) {
+    const sn = Number.isInteger(v?.season) ? v.season : parseInt(v?.season, 10);
+    if (Number.isFinite(sn) && sn > 0) mainSeasons.add(sn);
+    if (mainSeasons.size > 1) return false;
+  }
+  if (!mainSeasons.has(1)) return false;
+  const genres = Array.isArray(meta.genres) ? meta.genres.join(' ') : '';
+  const isAnim = /animation|anime|hoạt hình/i.test(genres);
+  const isOngoing = !/ended|canceled/i.test(String(meta.status || ''));
+  return isAnim || (isOngoing && meta.videos.length >= 40);
+}
+
+async function syncOngoingDonghuaMeta(meta, canonicalId, tmdbId, kv) {
+  if (!isEligibleForVnMaxSync(meta)) return { meta, synced: false };
+  const vnCacheKey = `mf_vnmax:${canonicalId}`;
+  let vnMaxEp = 0;
+  if (kv) {
+    try {
+      const cached = await kv.get(vnCacheKey);
+      if (cached !== null && cached !== undefined) {
+        vnMaxEp = parseInt(cached, 10) || 0;
+        const ext = extendSeriesVideosWithMaxEp(meta.videos, canonicalId, vnMaxEp);
+        return ext.changed ? { meta: { ...meta, videos: ext.videos }, synced: true } : { meta, synced: false };
+      }
+    } catch {
+      // ignore KV read errors
+    }
+  }
+
+  const titles = [];
+  let effectiveTmdbId = tmdbId;
+  if (kv) {
+    try {
+      const m2Key = canonicalId.startsWith('tmdb:')
+        ? `m2:series:tmdb:${canonicalId.slice(5)}`
+        : `m2:series:imdb:${canonicalId}`;
+      const rawInfo = await kv.get(m2Key);
+      if (rawInfo) {
+        const parsedInfo = JSON.parse(rawInfo);
+        if (!effectiveTmdbId && parsedInfo?.tmdbId) effectiveTmdbId = String(parsedInfo.tmdbId);
+        for (const t of parsedInfo?.titles || []) {
+          if (t && !titles.includes(t)) titles.push(t);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  for (const t of [meta.name, meta.originalName]) {
+    if (t && !titles.includes(t)) titles.push(t);
+  }
+  if (!titles.length) return { meta, synced: false };
+
+  try {
+    vnMaxEp = await lookupYanMaxEpisodeForSeries(titles, effectiveTmdbId, kv);
+  } catch {
+    vnMaxEp = 0;
+  }
+
+  if (kv) {
+    try {
+      await kv.put(vnCacheKey, String(vnMaxEp), { expirationTtl: KV_VNMAX_TTL_S });
+    } catch {
+      // ignore KV write errors
+    }
+  }
+
+  const ext = extendSeriesVideosWithMaxEp(meta.videos, canonicalId, vnMaxEp);
+  return ext.changed ? { meta: { ...meta, videos: ext.videos }, synced: true } : { meta, synced: false };
+}
+
 export async function resolveSeriesMetaFix(rawId, tmdbKey = '', kv = null) {
   const id = decodeURIComponent(String(rawId || '')).replace(/\.json$/i, '').trim();
   const isImdb = /^tt\d+$/i.test(id);
@@ -236,11 +375,13 @@ export async function resolveSeriesMetaFix(rawId, tmdbKey = '', kv = null) {
     return { meta: null, mode: 'unsupported-id' };
   }
 
-  // Step 1: Primary Nuvio Catalog lookup (fast passthrough when healthy)
+  // Step 1: Primary Nuvio Catalog lookup (fast passthrough when healthy, + auto-extend ongoing donghua)
   const primaryRes = await fetchJson(`${NUVIO_CATALOG_ORIGIN}/meta/series/${encodeURIComponent(id)}.json`, 4500);
   const primaryMeta = primaryRes?.meta && typeof primaryRes.meta === 'object' ? primaryRes.meta : null;
   if (primaryMeta && Array.isArray(primaryMeta.videos) && primaryMeta.videos.length > 0) {
-    return { meta: primaryMeta, mode: 'passthrough' };
+    const tmdbIdHint = isTmdb ? id.slice(5) : null;
+    const { meta: syncedMeta, synced } = await syncOngoingDonghuaMeta(primaryMeta, id, tmdbIdHint, kv);
+    return { meta: syncedMeta, mode: synced ? 'passthrough+vn-sync' : 'passthrough' };
   }
 
   // Step 2: Self-healing rescue when Nuvio Catalog returns 0 episodes (e.g. tt33501934 Muc Than Ky)
@@ -260,7 +401,8 @@ export async function resolveSeriesMetaFix(rawId, tmdbKey = '', kv = null) {
         id,
         videos: normalizeVideosForCanonicalId(tmdbCatMeta.videos, id)
       };
-      return { meta: merged, mode: 'nuvio-tmdb-rescue' };
+      const { meta: syncedMeta, synced } = await syncOngoingDonghuaMeta(merged, id, tmdbId, kv);
+      return { meta: syncedMeta, mode: synced ? 'nuvio-tmdb-rescue+vn-sync' : 'nuvio-tmdb-rescue' };
     }
   }
 
@@ -268,7 +410,8 @@ export async function resolveSeriesMetaFix(rawId, tmdbKey = '', kv = null) {
   if (tmdbId && tmdbKey) {
     const directMeta = await buildDirectTmdbSeriesMeta(tmdbId, id, tmdbKey, primaryMeta);
     if (directMeta && directMeta.videos.length > 0) {
-      return { meta: directMeta, mode: 'tmdb-direct-rescue' };
+      const { meta: syncedMeta, synced } = await syncOngoingDonghuaMeta(directMeta, id, tmdbId, kv);
+      return { meta: syncedMeta, mode: synced ? 'tmdb-direct-rescue+vn-sync' : 'tmdb-direct-rescue' };
     }
   }
 
