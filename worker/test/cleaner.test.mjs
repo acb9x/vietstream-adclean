@@ -6,10 +6,16 @@ import {
   findFirstConvertvSample,
   isAllowedTargetUrl
 } from '../src/cleaner.js';
-import worker, { extractYanMediaUrl, findMpegTsOffset } from '../src/index.js';
+import worker, {
+  extractYanMediaUrl,
+  findMpegTsOffset,
+  pickStreamToWarm,
+  resetPrefetchCooldownForTests
+} from '../src/index.js';
 import proberWorker from '../../prober/src/index.js';
 import {
   canonicalStreamKey,
+  computeNextEpisodeId,
   extractArchiveOrgId,
   extractHhDragonEpisodeGroups,
   extractHhDragonPlayerUrl,
@@ -1199,6 +1205,188 @@ test('Companion vietstream-head-prober enforces X-Prober-Token, blocks SSRF, and
     assert.equal(res.status, 200);
     const data = await res.json();
     assert.deepEqual(data.sizes, [4651009, 18257703, 0]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('computeNextEpisodeId and pickStreamToWarm handle all Stremio ID formats and bingeGroup matching', () => {
+  assert.equal(computeNextEpisodeId('tt12879782:1:47'), 'tt12879782:1:48');
+  assert.equal(computeNextEpisodeId('tt12879782%3A1%3A47.json'), 'tt12879782:1:48');
+  assert.equal(computeNextEpisodeId('tmdb:107962:2:19'), 'tmdb:107962:2:20');
+  assert.equal(computeNextEpisodeId('kitsu:43210:12'), 'kitsu:43210:13');
+  assert.equal(computeNextEpisodeId('kitsu:43210:1:12'), 'kitsu:43210:1:13');
+  assert.equal(computeNextEpisodeId('tt12879782'), null);
+  assert.equal(computeNextEpisodeId('tt12879782:1:5000'), null);
+
+  const streams = [
+    {
+      name: 'YanHH3D\n4K · Thuyết Minh',
+      url: `${WORKER_ORIGIN}/yan.m3u8?src=https%3A%2F%2Fscontent-sin2-9-xx.streamrpt2.site%2Fo2%2Fa.m3u8`,
+      behaviorHints: { bingeGroup: 'vietstream-sach-yanhh3d-thuyet-minh-4k' }
+    },
+    {
+      name: 'YanHH3D\nFHD · Thuyết Minh',
+      url: `${WORKER_ORIGIN}/yan.m3u8?src=https%3A%2F%2Fscontent-sin2-3-xx.streamrpt2.site%2Fo1%2Fb.m3u8`,
+      behaviorHints: { bingeGroup: 'vietstream-sach-yanhh3d-thuyet-minh-fhd' }
+    },
+    {
+      name: 'YanHH3D\nFHD · Vietsub',
+      url: `${WORKER_ORIGIN}/yan.m3u8?src=https%3A%2F%2Fscontent-sin2-3-xx.streamrpt2.site%2Fo1%2Fc.m3u8`,
+      behaviorHints: { bingeGroup: 'vietstream-sach-yanhh3d-vietsub-fhd' }
+    }
+  ];
+
+  // Exact bingeGroup match
+  assert.equal(
+    pickStreamToWarm(streams, 'vietstream-sach-yanhh3d-thuyet-minh-fhd')?.name,
+    'YanHH3D\nFHD · Thuyết Minh'
+  );
+  // Audio fallback when requested quality tier is unavailable on next ep
+  assert.equal(
+    pickStreamToWarm(streams.slice(1), 'vietstream-sach-yanhh3d-thuyet-minh-4k')?.name,
+    'YanHH3D\nFHD · Thuyết Minh'
+  );
+  // Default prefers first /yan.m3u8
+  assert.equal(pickStreamToWarm(streams)?.name, 'YanHH3D\n4K · Thuyết Minh');
+});
+
+test('Background ctx.waitUntil pre-warms next episode /stream and exact bingeGroup /yan.m3u8 into KV without cascading to E+2', async () => {
+  resetPrefetchCooldownForTests();
+  const kvStore = new Map();
+  const mockKv = {
+    async get(k) {
+      return kvStore.has(k) ? kvStore.get(k) : null;
+    },
+    async put(k, v) {
+      kvStore.set(k, v);
+    }
+  };
+  // Pre-seed metadata + YanHH3D slug + notFound for other providers so test focuses cleanly on Ep 47 -> Ep 48 prefetch
+  kvStore.set(
+    'm2:series:imdb:tt9999999',
+    JSON.stringify({
+      titles: ['Phàm Nhân Tu Tiên'],
+      year: 2020,
+      mediaType: 'tv',
+      tmdbId: '999999',
+      imdbId: 'tt9999999',
+      isAnimation: true
+    })
+  );
+  kvStore.set(
+    'd2:yanhh3d:999999:1:true',
+    JSON.stringify({ slug: 'pham-nhan-tu-tien', name: 'Phàm Nhân Tu Tiên', root: 'https://yanhh3d.you' })
+  );
+  for (const p of ['hhdragon:999999:1:true', 'hhtqnet:999999:1:true', 'hhhtqteam:999999:1:true']) {
+    kvStore.set(`d2:${p}`, JSON.stringify({ __notFound: true }));
+  }
+  for (const p of ['kkphim:999999:2020:1:true', 'phim4k:999999:2020:1:true']) {
+    kvStore.set(`d2:${p}`, JSON.stringify({ __notFound: true }));
+  }
+
+  const makeFakePngTs = (offset) => {
+    const buf = new Uint8Array(offset + 600);
+    buf[0] = 0x89;
+    buf[1] = 0x50;
+    buf[offset] = 0x47;
+    buf[offset + 188] = 0x47;
+    buf[offset + 376] = 0x47;
+    return buf;
+  };
+  const seg265 = makeFakePngTs(265);
+  const fetchedUrls = [];
+
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      fetchedUrls.push(u);
+      if (u === 'https://yanhh3d.you/pham-nhan-tu-tien/tap-47') {
+        return new Response(
+          '<a class="btn3dsv" data-src="https://scontent-sin2-3-xx.streamrpt2.site/o1/ep47-tm.m3u8">1080-</a>',
+          { status: 200 }
+        );
+      }
+      if (u === 'https://yanhh3d.you/sever2/pham-nhan-tu-tien/tap-47') {
+        return new Response(
+          '<a class="btn3dsv" data-src="https://scontent-sin2-3-xx.streamrpt2.site/o1/ep47-vs.m3u8">1080-</a>',
+          { status: 200 }
+        );
+      }
+      if (u === 'https://yanhh3d.you/pham-nhan-tu-tien/tap-48') {
+        return new Response(
+          '<a class="btn3dsv" data-src="https://scontent-sin2-3-xx.streamrpt2.site/o1/ep48-tm.m3u8">1080-</a>',
+          { status: 200 }
+        );
+      }
+      if (u === 'https://yanhh3d.you/sever2/pham-nhan-tu-tien/tap-48') {
+        return new Response(
+          '<a class="btn3dsv" data-src="https://scontent-sin2-3-xx.streamrpt2.site/o1/ep48-vs.m3u8">1080-</a>',
+          { status: 200 }
+        );
+      }
+      if (u.includes('streamrpt2.site/o1/ep47-tm.m3u8')) {
+        return new Response('#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6.0,\nhttps://sf16-ads-format-sign.tiktokcdn.com/obj/ep47_0\n#EXT-X-ENDLIST\n', { status: 200 });
+      }
+      if (u.includes('streamrpt2.site/o1/ep48-tm.m3u8')) {
+        return new Response('#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6.0,\nhttps://sf16-ads-format-sign.tiktokcdn.com/obj/ep48_0\n#EXT-X-ENDLIST\n', { status: 200 });
+      }
+      if (u.includes('tiktokcdn.com')) {
+        if (init?.method === 'HEAD') return new Response(null, { status: 200, headers: { 'Content-Length': '5000265' } });
+        const range = init?.headers?.Range || '';
+        if (range === 'bytes=0-4095') return new Response(seg265, { status: 206 });
+        if (range.startsWith('bytes=265-')) {
+          return new Response(seg265.subarray(265), { status: 206, headers: { 'Content-Range': 'bytes 265-864/865' } });
+        }
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    const env = { TMDB_API_KEY: 'unit-test-secret', PLAYLIST_CACHE: mockKv };
+    const bgTasks = [];
+    const ctx = { waitUntil(p) { bgTasks.push(p); } };
+
+    // 1. User opens Ep 47 /stream -> returns immediately & schedules background prefetch
+    const r47 = await worker.fetch(new Request(`${WORKER_ORIGIN}/stream/series/tt9999999%3A1%3A47.json`), env, ctx);
+    assert.equal(r47.status, 200);
+    assert.equal(r47.headers.get('X-Stream-Cache'), 'MISS');
+    assert.equal(r47.headers.get('X-Prefetch-Next'), 'scheduled');
+    const d47 = await r47.json();
+    assert.equal(d47.streams.length, 2);
+    assert.ok(d47.streams[0].url.includes('sid=tt9999999%3A1%3A47'));
+    assert.ok(d47.streams[0].url.includes('bg=vietstream-sach-yanhh3d-thuyet-minh-fhd'));
+
+    await Promise.all(bgTasks.splice(0));
+
+    // Verify Ep 47 & Ep 48 /stream are in KV, and Ep 49 was NOT cascaded
+    assert.ok(kvStore.has('s3:series:tt9999999:1:47'));
+    assert.ok(kvStore.has('s3:series:tt9999999:1:48'));
+    assert.equal(kvStore.has('s3:series:tt9999999:1:49'), false);
+
+    // 2. User plays Ep 47 /yan.m3u8 -> INSTANT KV HIT (pre-warmed in step 1!) & triggers Ep 48 /yan.m3u8 warm
+    const fetchesBeforePlay47 = fetchedUrls.length;
+    const play47 = await worker.fetch(new Request(d47.streams[0].url), env, ctx);
+    assert.equal(play47.status, 200);
+    assert.equal(play47.headers.get('X-AdClean-Cache'), 'HIT');
+    assert.equal(fetchedUrls.length, fetchesBeforePlay47); // 0 upstream fetches for Ep 47 playback!
+
+    await Promise.all(bgTasks.splice(0));
+
+    // 3. User reaches credits & clicks Next Episode (Ep 48, unencoded ':' ID) -> BOTH /stream AND /yan.m3u8 are INSTANT KV HITs!
+    const fetchesBefore48 = fetchedUrls.length;
+    const r48 = await worker.fetch(new Request(`${WORKER_ORIGIN}/stream/series/tt9999999:1:48.json?noprefetch=1`), env, ctx);
+    assert.equal(r48.status, 200);
+    assert.equal(r48.headers.get('X-Stream-Cache'), 'KV-HIT');
+    const d48 = await r48.json();
+    assert.equal(d48.streams.length, 2);
+
+    const play48 = await worker.fetch(new Request(`${d48.streams[0].url}&noprefetch=1`), env, ctx);
+    assert.equal(play48.status, 200);
+    assert.equal(play48.headers.get('X-AdClean-Cache'), 'HIT');
+    const m3u8_48 = await play48.text();
+    assert.ok(m3u8_48.includes('#EXT-X-BYTERANGE:5000000@265'));
+    assert.equal(fetchedUrls.length, fetchesBefore48); // ZERO upstream network calls for Ep 48!
   } finally {
     globalThis.fetch = origFetch;
   }

@@ -3,7 +3,13 @@ import {
   findFirstConvertvSample,
   isAllowedTargetUrl
 } from './cleaner.js';
-import { buildManifest, getStremioStreams, isYanPlayerHost } from './providers.js';
+import {
+  buildManifest,
+  computeNextEpisodeId,
+  getStremioStreams,
+  isYanPlayerHost,
+  normalizeStremioId
+} from './providers.js';
 import {
   buildMetaFixManifest,
   fetchWrappedNuvioCatalogManifest,
@@ -15,12 +21,59 @@ const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const MAX_PLAYLIST_BYTES = 2 * 1024 * 1024;
 const KV_TTL_SECONDS = 24 * 60 * 60; // 24 hours auto-expiry
-const CLEAN_CACHE_TTL_SECONDS = 10 * 60; // 10 minutes cache for /clean.m3u8
-const YAN_CACHE_TTL_SECONDS = 30 * 60; // 30 minutes cache for /yan.m3u8 (exact BYTERANGE playlist)
+const CLEAN_CACHE_TTL_SECONDS = 60 * 60; // 60 minutes cache for /clean.m3u8
+const YAN_CACHE_TTL_SECONDS = 2 * 60 * 60; // 2 hours cache for /yan.m3u8 (upstream signed segs live >16h)
+const STREAM_KV_TTL_SECONDS = 90 * 60; // 90 minutes KV cache for /stream (survives full episode duration)
+const STREAM_EDGE_TTL_SECONDS = 30 * 60; // 30 minutes Edge Cache for /stream
+const PREFETCH_COOLDOWN_MS = 90 * 1000;
 const DIRECT_BYTERANGE_PROBE_LEN = 67108864; // Used only for 206 Range probe (never emitted to players!)
 const HEAD_PROBER_URL = 'https://vietstream-head-prober.vietstream-adclean.workers.dev/head-batch';
 const HEAD_BATCH_SIZE = 42;
 const MAX_HEAD_BATCHES = 24; // up to 1,008 segments (~100 min compilation)
+
+const recentPrefetches = new Map();
+
+function shouldRunPrefetch(key) {
+  if (!key) return false;
+  const now = Date.now();
+  const prev = recentPrefetches.get(key);
+  if (prev && now - prev < PREFETCH_COOLDOWN_MS) return false;
+  if (recentPrefetches.size >= 300) {
+    const firstKey = recentPrefetches.keys().next().value;
+    recentPrefetches.delete(firstKey);
+  }
+  recentPrefetches.set(key, now);
+  return true;
+}
+
+export function resetPrefetchCooldownForTests() {
+  recentPrefetches.clear();
+}
+
+export function pickStreamToWarm(streams, preferredBingeGroup = '') {
+  if (!Array.isArray(streams) || !streams.length) return null;
+  const warmable = streams.filter((s) => typeof s?.url === 'string' && /\/(?:yan|clean)\.m3u8\?/i.test(s.url));
+  if (!warmable.length) return null;
+  const targetBg = String(preferredBingeGroup || '').trim().toLowerCase();
+  if (targetBg) {
+    const exact = warmable.find(
+      (s) => String(s?.behaviorHints?.bingeGroup || '').trim().toLowerCase() === targetBg
+    );
+    if (exact) return exact;
+    // Fallback: match same audio preference (e.g. thuyet-minh / vietsub) when quality tier differs between episodes
+    const wantTm = targetBg.includes('thuyet-minh');
+    const wantVs = targetBg.includes('vietsub');
+    if (wantTm || wantVs) {
+      const sameAudio = warmable.find((s) => {
+        const bg = String(s?.behaviorHints?.bingeGroup || '').toLowerCase();
+        return wantTm ? bg.includes('thuyet-minh') : bg.includes('vietsub');
+      });
+      if (sameAudio) return sameAudio;
+    }
+  }
+  const firstYan = warmable.find((s) => s.url.includes('/yan.m3u8?'));
+  return firstYan || warmable[0];
+}
 
 export function extractYanMediaUrl(html, playerUrl) {
   const text = String(html || '');
@@ -211,28 +264,19 @@ async function probeAllSegmentSizes(segUrls, env) {
   return new Array(segUrls.length).fill(0);
 }
 
-async function handleYanPlaylist(reqUrl, env) {
-  const srcUrl = reqUrl.searchParams.get('src') || '';
-  const referer = reqUrl.searchParams.get('ref') || 'https://yanhh3d.you/';
-  if (!isAllowedTargetUrl(srcUrl) || !isYanPlayerHost(srcUrl)) {
-    return new Response('Invalid YanHH3D player URL', { status: 400, headers: corsHeaders() });
-  }
-
+async function resolveYanPlaylist(srcUrl, referer, origin, env, bypassCache = false) {
   let kvKey = null;
-  const bypassCache = reqUrl.searchParams.get('nocache') === '1';
-  if (env?.PLAYLIST_CACHE && !bypassCache) {
-    kvKey = `y3:${await sha256Hex(`${reqUrl.origin}|${srcUrl}`, 24)}`;
-    const cached = await env.PLAYLIST_CACHE.get(kvKey);
-    if (cached) {
-      return new Response(cached, {
-        status: 200,
-        headers: corsHeaders({
-          'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
-          'Cache-Control': 'public, max-age=300',
-          'X-Content-Type-Options': 'nosniff',
-          'X-AdClean-Cache': 'HIT'
-        })
-      });
+  if (env?.PLAYLIST_CACHE) {
+    kvKey = `y3:${await sha256Hex(`${origin}|${srcUrl}`, 24)}`;
+    if (!bypassCache) {
+      try {
+        const cached = await env.PLAYLIST_CACHE.get(kvKey);
+        if (cached) {
+          return { ok: true, status: 200, body: cached, cacheStatus: 'HIT' };
+        }
+      } catch {
+        // ignore KV read errors
+      }
     }
   }
 
@@ -241,13 +285,13 @@ async function handleYanPlaylist(reqUrl, env) {
 
   const pRes = await fetch(srcUrl, { method: 'GET', headers: pHeaders, redirect: 'follow' });
   if (!pRes.ok) {
-    return new Response(`YanHH3D player returned HTTP ${pRes.status}`, { status: 502, headers: corsHeaders() });
+    return { ok: false, status: 502, error: `YanHH3D player returned HTTP ${pRes.status}` };
   }
   const pText = await pRes.text();
   const effectivePlayerUrl = pRes.url || srcUrl;
   const mediaUrl = extractYanMediaUrl(pText, effectivePlayerUrl);
   if (!mediaUrl || !isAllowedTargetUrl(mediaUrl)) {
-    return new Response('Could not extract YanHH3D HLS stream', { status: 502, headers: corsHeaders() });
+    return { ok: false, status: 502, error: 'Could not extract YanHH3D HLS stream' };
   }
 
   let mediaText = pText;
@@ -256,14 +300,14 @@ async function handleYanPlaylist(reqUrl, env) {
     const mHeaders = { 'User-Agent': DEFAULT_UA, Accept: '*/*', Referer: `${new URL(effectivePlayerUrl).origin}/` };
     const mRes = await fetch(mediaUrl, { method: 'GET', headers: mHeaders, redirect: 'follow' });
     if (!mRes.ok) {
-      return new Response(`YanHH3D playlist returned HTTP ${mRes.status}`, { status: 502, headers: corsHeaders() });
+      return { ok: false, status: 502, error: `YanHH3D playlist returned HTTP ${mRes.status}` };
     }
     mediaText = await mRes.text();
     effectiveMediaUrl = mRes.url || mediaUrl;
   }
 
   if (!mediaText.trimStart().startsWith('#EXTM3U')) {
-    return new Response('YanHH3D upstream is not #EXTM3U', { status: 415, headers: corsHeaders() });
+    return { ok: false, status: 415, error: 'YanHH3D upstream is not #EXTM3U' };
   }
 
   const lines = mediaText.split(/\r?\n/);
@@ -322,7 +366,7 @@ async function handleYanPlaylist(reqUrl, env) {
       } else if (tsOffset > 0 || /\.png(?:[?#]|$)/i.test(absSeg)) {
         const sig = await signSegUrl(absSeg, tsOffset, env);
         outLines.push(
-          `${reqUrl.origin}/seg.ts?u=${encodeURIComponent(absSeg)}&off=${tsOffset}&sig=${sig}&f=.ts`
+          `${origin}/seg.ts?u=${encodeURIComponent(absSeg)}&off=${tsOffset}&sig=${sig}&f=.ts`
         );
       } else {
         outLines.push(absSeg);
@@ -340,24 +384,64 @@ async function handleYanPlaylist(reqUrl, env) {
       : 'direct-clean';
 
   const finalBody = outLines.join('\n') + '\n';
-  if (env?.PLAYLIST_CACHE && !kvKey) {
-    kvKey = `y3:${await sha256Hex(`${reqUrl.origin}|${srcUrl}`, 24)}`;
-  }
   if (env?.PLAYLIST_CACHE && kvKey) {
-    await env.PLAYLIST_CACHE.put(kvKey, finalBody, { expirationTtl: YAN_CACHE_TTL_SECONDS });
+    try {
+      await env.PLAYLIST_CACHE.put(kvKey, finalBody, { expirationTtl: YAN_CACHE_TTL_SECONDS });
+    } catch {
+      // ignore KV write errors
+    }
   }
 
-  return new Response(finalBody, {
+  return {
+    ok: true,
     status: 200,
-    headers: corsHeaders({
-      'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
-      'Cache-Control': 'public, max-age=300',
-      'X-Content-Type-Options': 'nosniff',
-      'X-AdClean-Cache': 'MISS',
-      'X-Yan-Ts-Offset': String(tsOffset),
-      'X-Yan-Mode': yanMode,
-      'X-Yan-Exact-Count': `${exactCount}/${allSegUrls.length}`
-    })
+    body: finalBody,
+    cacheStatus: 'MISS',
+    tsOffset,
+    yanMode,
+    exactCount,
+    totalSegs: allSegUrls.length
+  };
+}
+
+async function handleYanPlaylist(request, reqUrl, env, ctx) {
+  const srcUrl = reqUrl.searchParams.get('src') || '';
+  const referer = reqUrl.searchParams.get('ref') || 'https://yanhh3d.you/';
+  if (!isAllowedTargetUrl(srcUrl) || !isYanPlayerHost(srcUrl)) {
+    return new Response('Invalid YanHH3D player URL', { status: 400, headers: corsHeaders() });
+  }
+
+  const bypassCache = reqUrl.searchParams.get('nocache') === '1';
+  const result = await resolveYanPlaylist(srcUrl, referer, reqUrl.origin, env, bypassCache);
+  if (!result.ok) {
+    return new Response(result.error || 'YanHH3D error', { status: result.status || 502, headers: corsHeaders() });
+  }
+
+  // Background pre-warm of Next Episode (/stream + exact matching bingeGroup /yan.m3u8) while user watches current ep!
+  const sid = reqUrl.searchParams.get('sid') || '';
+  const bg = reqUrl.searchParams.get('bg') || '';
+  const noPrefetch = bypassCache || reqUrl.searchParams.get('noprefetch') === '1';
+  let prefetchScheduled = false;
+  if (ctx?.waitUntil && !noPrefetch && request.method === 'GET' && sid) {
+    prefetchScheduled = scheduleNextEpisodeFromPlayback(sid, bg, reqUrl.origin, env, ctx);
+  }
+
+  const headers = {
+    'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+    'Cache-Control': 'public, max-age=300',
+    'X-Content-Type-Options': 'nosniff',
+    'X-AdClean-Cache': result.cacheStatus,
+    'X-Prefetch-Next': prefetchScheduled ? 'scheduled' : 'skipped'
+  };
+  if (result.cacheStatus === 'MISS') {
+    headers['X-Yan-Ts-Offset'] = String(result.tsOffset);
+    headers['X-Yan-Mode'] = result.yanMode;
+    headers['X-Yan-Exact-Count'] = `${result.exactCount}/${result.totalSegs}`;
+  }
+
+  return new Response(result.body, {
+    status: 200,
+    headers: corsHeaders(headers)
   });
 }
 
@@ -708,6 +792,343 @@ async function handleServeStored(id, env) {
   });
 }
 
+async function resolveCleanPlaylist(targetUrl, referer, origin, env, bypassCache = false) {
+  let kvCacheKey = null;
+  if (env?.PLAYLIST_CACHE) {
+    kvCacheKey = `c2:${await sha256Hex(`${origin}|${targetUrl}|${referer}`, 24)}`;
+    if (!bypassCache) {
+      try {
+        const cached = await env.PLAYLIST_CACHE.get(kvCacheKey);
+        if (cached) {
+          return { ok: true, status: 200, body: cached, cacheStatus: 'HIT' };
+        }
+      } catch {
+        // ignore KV read errors
+      }
+    }
+  }
+
+  const { res: upstreamRes, err: upstreamErr, headers: upstreamHeaders } =
+    await fetchPlaylistWithRetry(targetUrl, referer);
+
+  if (!upstreamRes) {
+    return {
+      ok: false,
+      redirectUrl: targetUrl,
+      fallbackHeader: `network:${upstreamErr?.message || 'error'}`
+    };
+  }
+
+  if (!upstreamRes.ok) {
+    if ((upstreamRes.status === 403 || upstreamRes.status === 404) && isKkphimHost(targetUrl)) {
+      const relayBody = await fetchViaKkphimRelay(targetUrl, referer, origin);
+      if (relayBody) {
+        if (env?.PLAYLIST_CACHE && kvCacheKey) {
+          try {
+            await env.PLAYLIST_CACHE.put(kvCacheKey, relayBody, {
+              expirationTtl: CLEAN_CACHE_TTL_SECONDS
+            });
+          } catch {
+            // ignore
+          }
+        }
+        return { ok: true, status: 200, body: relayBody, cacheStatus: 'MISS', mode: 'relay' };
+      }
+    }
+    if (upstreamRes.status === 403 || upstreamRes.status === 404) {
+      return {
+        ok: false,
+        redirectUrl: targetUrl,
+        fallbackHeader: `upstream-${upstreamRes.status}`
+      };
+    }
+    return { ok: false, status: upstreamRes.status, error: `Upstream returned HTTP ${upstreamRes.status}` };
+  }
+
+  const contentLength = Number(upstreamRes.headers.get('content-length') || '0');
+  if (contentLength > MAX_PLAYLIST_BYTES) {
+    return { ok: false, status: 413, error: 'Payload too large for HLS playlist' };
+  }
+
+  const rawText = await upstreamRes.text();
+  if (rawText.length > MAX_PLAYLIST_BYTES) {
+    return { ok: false, status: 413, error: 'Payload too large for HLS playlist' };
+  }
+
+  if (!rawText.trimStart().startsWith('#EXTM3U')) {
+    return { ok: false, status: 415, error: 'Upstream response is not an HLS playlist (#EXTM3U)' };
+  }
+
+  const effectiveUrl = upstreamRes.url || targetUrl;
+  const convertvSample = findFirstConvertvSample(rawText, effectiveUrl);
+  const canRestoreConvertv = convertvSample
+    ? await checkUrlExists(convertvSample, upstreamHeaders)
+    : false;
+
+  const cleaned = cleanPlaylist(rawText, {
+    playlistUrl: effectiveUrl,
+    workerOrigin: origin,
+    referer,
+    canRestoreConvertv
+  });
+
+  // Auto-unwrap fake-PNG disguised MPEG-TS segments (e.g. Phim4K / streamvsmov.com variable PNG header)
+  let finalBody = cleaned.body;
+  let fakePngStripped = false;
+  if (!cleaned.isMaster) {
+    const cleanedLines = cleaned.body.split(/\r?\n/);
+    const firstSeg = cleanedLines.find((l) => l && !l.startsWith('#'));
+    if (firstSeg && /\.(?:png|jpe?g|gif|webp|bmp)(?:[?#]|$)/i.test(firstSeg)) {
+      const tsOff = await probeYanSegmentOffset(firstSeg, referer || `${new URL(effectiveUrl).origin}/`);
+      if (tsOff > 0) {
+        fakePngStripped = true;
+        const rewrittenLines = [];
+        for (const ln of cleanedLines) {
+          if (!ln) continue;
+          if (!ln.startsWith('#') && /\.(?:png|jpe?g|gif|webp|bmp)(?:[?#]|$)/i.test(ln)) {
+            const sig = await signSegUrl(ln, 'auto', env);
+            rewrittenLines.push(`${origin}/seg.ts?u=${encodeURIComponent(ln)}&off=auto&sig=${sig}&f=.ts`);
+          } else {
+            rewrittenLines.push(ln);
+          }
+        }
+        finalBody = rewrittenLines.join('\n') + '\n';
+      }
+    }
+  }
+
+  if (env?.PLAYLIST_CACHE && kvCacheKey) {
+    try {
+      await env.PLAYLIST_CACHE.put(kvCacheKey, finalBody, {
+        expirationTtl: CLEAN_CACHE_TTL_SECONDS
+      });
+    } catch {
+      // ignore KV write errors
+    }
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    body: finalBody,
+    cacheStatus: 'MISS',
+    isMaster: cleaned.isMaster,
+    removedAds: cleaned.removedAds,
+    restoredBanners: cleaned.restoredBanners,
+    fakePngStripped
+  };
+}
+
+async function warmStreamUrl(streamUrl, origin, env) {
+  if (!streamUrl || !env?.PLAYLIST_CACHE) return false;
+  let u;
+  try {
+    u = new URL(streamUrl);
+  } catch {
+    return false;
+  }
+  if (u.pathname === '/yan.m3u8') {
+    const src = u.searchParams.get('src') || '';
+    const ref = u.searchParams.get('ref') || 'https://yanhh3d.you/';
+    if (!isAllowedTargetUrl(src) || !isYanPlayerHost(src)) return false;
+    if (!shouldRunPrefetch(`yan:${src}`)) return false;
+    const res = await resolveYanPlaylist(src, ref, origin, env, false);
+    return Boolean(res?.ok);
+  }
+  if (u.pathname === '/clean.m3u8') {
+    const target = u.searchParams.get('url') || '';
+    const ref = u.searchParams.get('ref') || '';
+    if (!isAllowedTargetUrl(target)) return false;
+    if (!shouldRunPrefetch(`clean:${target}`)) return false;
+    const res = await resolveCleanPlaylist(target, ref, origin, env, false);
+    if (res?.ok && res.isMaster && res.body) {
+      const firstChild = res.body
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find((l) => l && !l.startsWith('#') && l.includes('/clean.m3u8?'));
+      if (firstChild) {
+        try {
+          const cu = new URL(firstChild);
+          const childTarget = cu.searchParams.get('url') || '';
+          const childRef = cu.searchParams.get('ref') || ref;
+          if (isAllowedTargetUrl(childTarget)) {
+            await resolveCleanPlaylist(childTarget, childRef, origin, env, false);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return Boolean(res?.ok);
+  }
+  return false;
+}
+
+async function resolveAndCacheStreams(type, rawId, origin, env, ctx, { bypassCache = false, isPrefetch = false } = {}) {
+  const canonicalId = normalizeStremioId(rawId);
+  const edgeCache = typeof caches !== 'undefined' ? caches.default : null;
+  const cacheKey = new Request(`${origin}/stream/${type}/${encodeURIComponent(canonicalId)}.json`, {
+    method: 'GET'
+  });
+  const kvKey = `s3:${type}:${canonicalId}`;
+
+  if (edgeCache && !bypassCache && !isPrefetch) {
+    try {
+      const hit = await edgeCache.match(cacheKey);
+      if (hit) {
+        const text = await hit.text();
+        let streams = [];
+        try {
+          streams = JSON.parse(text)?.streams || [];
+        } catch {
+          streams = [];
+        }
+        return { canonicalId, streams, bodyText: text, cacheStatus: 'HIT' };
+      }
+    } catch {
+      // ignore edge cache errors
+    }
+  }
+
+  if (env?.PLAYLIST_CACHE && !bypassCache) {
+    try {
+      const kvRaw = await env.PLAYLIST_CACHE.get(kvKey);
+      if (kvRaw) {
+        let streams = [];
+        try {
+          streams = JSON.parse(kvRaw)?.streams || [];
+        } catch {
+          streams = [];
+        }
+        if (streams.length > 0) {
+          if (edgeCache && !isPrefetch) {
+            const edgeResp = new Response(kvRaw, {
+              status: 200,
+              headers: corsHeaders({
+                'Content-Type': 'application/json; charset=utf-8',
+                'Cache-Control': `public, max-age=${STREAM_EDGE_TTL_SECONDS}`,
+                'X-Stream-Cache': 'KV-HIT'
+              })
+            });
+            try {
+              const putP = edgeCache.put(cacheKey, edgeResp);
+              if (ctx?.waitUntil) ctx.waitUntil(putP);
+              else await putP;
+            } catch {
+              // ignore
+            }
+          }
+          return { canonicalId, streams, bodyText: kvRaw, cacheStatus: 'KV-HIT' };
+        }
+      }
+    } catch {
+      // ignore KV read errors
+    }
+  }
+
+  const streams = await getStremioStreams(
+    type,
+    canonicalId,
+    origin,
+    env?.TMDB_API_KEY || '',
+    env?.PLAYLIST_CACHE || null,
+    { isPrefetch }
+  );
+  const bodyText = JSON.stringify({ streams });
+
+  if (streams.length > 0) {
+    if (env?.PLAYLIST_CACHE) {
+      try {
+        await env.PLAYLIST_CACHE.put(kvKey, bodyText, { expirationTtl: STREAM_KV_TTL_SECONDS });
+      } catch {
+        // ignore KV write errors
+      }
+    }
+    if (edgeCache) {
+      const edgeResp = new Response(bodyText, {
+        status: 200,
+        headers: corsHeaders({
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': `public, max-age=${STREAM_EDGE_TTL_SECONDS}`,
+          'X-Stream-Cache': 'MISS'
+        })
+      });
+      try {
+        const putP = edgeCache.put(cacheKey, edgeResp);
+        if (ctx?.waitUntil) ctx.waitUntil(putP);
+        else await putP;
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return { canonicalId, streams, bodyText, cacheStatus: 'MISS' };
+}
+
+function schedulePrefetchAfterStream(type, canonicalId, streams, cacheStatus, origin, env, ctx) {
+  if (type !== 'series' || !Array.isArray(streams) || !streams.length || !ctx?.waitUntil) return false;
+  const nextId = computeNextEpisodeId(canonicalId);
+  const warmCurrent = pickStreamToWarm(streams);
+  const workKey = `stream:${canonicalId}`;
+  if (!shouldRunPrefetch(workKey)) return false;
+
+  ctx.waitUntil(
+    (async () => {
+      const warmCurrentTask = warmCurrent?.url
+        ? warmStreamUrl(warmCurrent.url, origin, env).catch(() => false)
+        : Promise.resolve(false);
+
+      const nextStreamTask =
+        nextId && shouldRunPrefetch(`next-stream:${nextId}`)
+          ? resolveAndCacheStreams('series', nextId, origin, env, ctx, { isPrefetch: true }).catch(() => null)
+          : Promise.resolve(null);
+
+      // Run current-ep playlist warm and next-ep /stream warm in parallel to cut wall-clock time in half
+      const [, nextRes] = await Promise.all([warmCurrentTask, nextStreamTask]);
+
+      // If current /stream was a cache HIT (0 upstream fetches used), also warm next ep's top playlist!
+      if (cacheStatus !== 'MISS' && nextRes?.streams?.length) {
+        const nextTop = pickStreamToWarm(nextRes.streams);
+        if (nextTop?.url) {
+          try {
+            await warmStreamUrl(nextTop.url, origin, env);
+          } catch {
+            // ignore background errors
+          }
+        }
+      }
+    })()
+  );
+  return true;
+}
+
+function scheduleNextEpisodeFromPlayback(sid, bg, origin, env, ctx) {
+  if (!sid || !ctx?.waitUntil) return false;
+  const nextId = computeNextEpisodeId(sid);
+  if (!nextId) return false;
+  const workKey = `play:${nextId}:${bg || 'default'}`;
+  if (!shouldRunPrefetch(workKey)) return false;
+
+  ctx.waitUntil(
+    (async () => {
+      try {
+        const nextRes = await resolveAndCacheStreams('series', nextId, origin, env, ctx, {
+          isPrefetch: true
+        });
+        if (!nextRes?.streams?.length) return;
+        const target = pickStreamToWarm(nextRes.streams, bg);
+        if (target?.url) {
+          await warmStreamUrl(target.url, origin, env);
+        }
+      } catch {
+        // ignore background errors
+      }
+    })()
+  );
+  return true;
+}
+
 export default {
   async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') {
@@ -903,50 +1324,36 @@ export default {
       const type = streamMatch[1].toLowerCase();
       const rawId = streamMatch[2];
       const bypassCache = reqUrl.searchParams.get('nocache') === '1';
-      const edgeCache = typeof caches !== 'undefined' ? caches.default : null;
-      const cacheKey = new Request(`${reqUrl.origin}/stream/${type}/${rawId}.json`, { method: 'GET' });
+      const noPrefetch = bypassCache || reqUrl.searchParams.get('noprefetch') === '1';
 
-      if (edgeCache && !bypassCache) {
-        try {
-          const hit = await edgeCache.match(cacheKey);
-          if (hit) {
-            const headers = new Headers(hit.headers);
-            headers.set('X-Stream-Cache', 'HIT');
-            return new Response(hit.body, { status: hit.status, headers });
-          }
-        } catch {
-          // ignore edge cache errors
-        }
+      const res = await resolveAndCacheStreams(type, rawId, reqUrl.origin, env, ctx, {
+        bypassCache,
+        isPrefetch: false
+      });
+
+      let prefetchScheduled = false;
+      if (!noPrefetch && type === 'series' && res.streams.length > 0 && ctx?.waitUntil) {
+        prefetchScheduled = schedulePrefetchAfterStream(
+          type,
+          res.canonicalId,
+          res.streams,
+          res.cacheStatus,
+          reqUrl.origin,
+          env,
+          ctx
+        );
       }
 
-      const streams = await getStremioStreams(
-        type,
-        rawId,
-        reqUrl.origin,
-        env?.TMDB_API_KEY || '',
-        env?.PLAYLIST_CACHE || null
-      );
-      const ttl = streams.length > 0 ? 600 : 30;
-      const resp = new Response(JSON.stringify({ streams }), {
+      const ttl = res.streams.length > 0 ? STREAM_EDGE_TTL_SECONDS : 30;
+      return new Response(res.bodyText, {
         status: 200,
         headers: corsHeaders({
           'Content-Type': 'application/json; charset=utf-8',
           'Cache-Control': `public, max-age=${ttl}`,
-          'X-Stream-Cache': 'MISS'
+          'X-Stream-Cache': res.cacheStatus,
+          'X-Prefetch-Next': prefetchScheduled ? 'scheduled' : 'skipped'
         })
       });
-
-      if (edgeCache && !bypassCache && streams.length > 0) {
-        try {
-          const putPromise = edgeCache.put(cacheKey, resp.clone());
-          if (ctx?.waitUntil) ctx.waitUntil(putPromise);
-          else await putPromise;
-        } catch {
-          // ignore edge cache write errors
-        }
-      }
-
-      return resp;
     }
 
     if (reqUrl.pathname === '/clean' && request.method === 'POST') {
@@ -959,7 +1366,7 @@ export default {
     }
 
     if (reqUrl.pathname === '/yan.m3u8') {
-      return handleYanPlaylist(reqUrl, env);
+      return handleYanPlaylist(request, reqUrl, env, ctx);
     }
 
     if (reqUrl.pathname === '/seg.ts') {
@@ -980,155 +1387,51 @@ export default {
       });
     }
 
-    // Check KV cache for previously cleaned playlist
-    let kvCacheKey = null;
-    if (env?.PLAYLIST_CACHE) {
-      kvCacheKey = `c2:${await sha256Hex(`${reqUrl.origin}|${targetUrl}|${referer}`, 24)}`;
-      const cached = await env.PLAYLIST_CACHE.get(kvCacheKey);
-      if (cached) {
-        return new Response(cached, {
-          status: 200,
-          headers: corsHeaders({
-            'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
-            'Cache-Control': 'public, max-age=300',
-            'X-Content-Type-Options': 'nosniff',
-            'X-AdClean-Cache': 'HIT'
-          })
-        });
-      }
-    }
+    const bypassCache = reqUrl.searchParams.get('nocache') === '1';
+    const cleanRes = await resolveCleanPlaylist(targetUrl, referer, reqUrl.origin, env, bypassCache);
 
-    const { res: upstreamRes, err: upstreamErr, headers: upstreamHeaders } =
-      await fetchPlaylistWithRetry(targetUrl, referer);
-
-    if (!upstreamRes) {
-      // Network failure from edge: redirect client directly to origin stream so playback still works
-      return new Response(null, {
-        status: 302,
-        headers: corsHeaders({
-          Location: targetUrl,
-          'X-AdClean-Fallback': `network:${upstreamErr?.message || 'error'}`
-        })
-      });
-    }
-
-    if (!upstreamRes.ok) {
-      // Tier 2: When KKPhim geo-blocks edge IP (403/404), fetch ad-free playlist via relay & cache in KV
-      if ((upstreamRes.status === 403 || upstreamRes.status === 404) && isKkphimHost(targetUrl)) {
-        const relayBody = await fetchViaKkphimRelay(targetUrl, referer, reqUrl.origin);
-        if (relayBody) {
-          if (env?.PLAYLIST_CACHE && kvCacheKey) {
-            await env.PLAYLIST_CACHE.put(kvCacheKey, relayBody, {
-              expirationTtl: CLEAN_CACHE_TTL_SECONDS
-            });
-          }
-          return new Response(relayBody, {
-            status: 200,
-            headers: corsHeaders({
-              'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
-              'Cache-Control': 'public, max-age=300',
-              'X-Content-Type-Options': 'nosniff',
-              'X-AdClean-Cache': 'MISS',
-              'X-AdClean-Mode': 'relay'
-            })
-          });
-        }
-      }
-      // Tier 3: Redirect client directly so playback never breaks
-      if (upstreamRes.status === 403 || upstreamRes.status === 404) {
+    if (!cleanRes.ok) {
+      if (cleanRes.redirectUrl) {
         return new Response(null, {
           status: 302,
           headers: corsHeaders({
-            Location: targetUrl,
-            'X-AdClean-Fallback': `upstream-${upstreamRes.status}`
+            Location: cleanRes.redirectUrl,
+            'X-AdClean-Fallback': cleanRes.fallbackHeader || 'fallback'
           })
         });
       }
-      return new Response(`Upstream returned HTTP ${upstreamRes.status}`, {
-        status: upstreamRes.status,
+      return new Response(cleanRes.error || 'Upstream error', {
+        status: cleanRes.status || 502,
         headers: corsHeaders()
       });
     }
 
-    const contentLength = Number(upstreamRes.headers.get('content-length') || '0');
-    if (contentLength > MAX_PLAYLIST_BYTES) {
-      return new Response('Payload too large for HLS playlist', {
-        status: 413,
-        headers: corsHeaders()
-      });
+    // Background pre-warm of Next Episode when watching /clean.m3u8 series
+    const cleanSid = reqUrl.searchParams.get('sid') || '';
+    const cleanBg = reqUrl.searchParams.get('bg') || '';
+    const cleanNoPrefetch = bypassCache || reqUrl.searchParams.get('noprefetch') === '1';
+    if (ctx?.waitUntil && !cleanNoPrefetch && request.method === 'GET' && cleanSid) {
+      scheduleNextEpisodeFromPlayback(cleanSid, cleanBg, reqUrl.origin, env, ctx);
     }
 
-    const rawText = await upstreamRes.text();
-    if (rawText.length > MAX_PLAYLIST_BYTES) {
-      return new Response('Payload too large for HLS playlist', {
-        status: 413,
-        headers: corsHeaders()
-      });
+    const cleanHeaders = {
+      'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+      'Cache-Control': 'public, max-age=300',
+      'X-Content-Type-Options': 'nosniff',
+      'X-AdClean-Cache': cleanRes.cacheStatus
+    };
+    if (cleanRes.mode) {
+      cleanHeaders['X-AdClean-Mode'] = cleanRes.mode;
+    } else if (cleanRes.cacheStatus === 'MISS') {
+      cleanHeaders['X-AdClean-Is-Master'] = String(cleanRes.isMaster);
+      cleanHeaders['X-AdClean-Removed-Ads'] = String(cleanRes.removedAds);
+      cleanHeaders['X-AdClean-Restored-Banners'] = String(cleanRes.restoredBanners);
+      cleanHeaders['X-AdClean-Unwrap-Png'] = String(cleanRes.fakePngStripped);
     }
 
-    if (!rawText.trimStart().startsWith('#EXTM3U')) {
-      return new Response('Upstream response is not an HLS playlist (#EXTM3U)', {
-        status: 415,
-        headers: corsHeaders()
-      });
-    }
-
-    const effectiveUrl = upstreamRes.url || targetUrl;
-    const convertvSample = findFirstConvertvSample(rawText, effectiveUrl);
-    const canRestoreConvertv = convertvSample
-      ? await checkUrlExists(convertvSample, upstreamHeaders)
-      : false;
-
-    const cleaned = cleanPlaylist(rawText, {
-      playlistUrl: effectiveUrl,
-      workerOrigin: reqUrl.origin,
-      referer,
-      canRestoreConvertv
-    });
-
-    // Auto-unwrap fake-PNG disguised MPEG-TS segments (e.g. Phim4K / streamvsmov.com variable PNG header)
-    let finalBody = cleaned.body;
-    let fakePngStripped = false;
-    if (!cleaned.isMaster) {
-      const cleanedLines = cleaned.body.split(/\r?\n/);
-      const firstSeg = cleanedLines.find((l) => l && !l.startsWith('#'));
-      if (firstSeg && /\.(?:png|jpe?g|gif|webp|bmp)(?:[?#]|$)/i.test(firstSeg)) {
-        const tsOff = await probeYanSegmentOffset(firstSeg, referer || `${new URL(effectiveUrl).origin}/`);
-        if (tsOff > 0) {
-          fakePngStripped = true;
-          const rewrittenLines = [];
-          for (const ln of cleanedLines) {
-            if (!ln) continue;
-            if (!ln.startsWith('#') && /\.(?:png|jpe?g|gif|webp|bmp)(?:[?#]|$)/i.test(ln)) {
-              const sig = await signSegUrl(ln, 'auto', env);
-              rewrittenLines.push(`${reqUrl.origin}/seg.ts?u=${encodeURIComponent(ln)}&off=auto&sig=${sig}&f=.ts`);
-            } else {
-              rewrittenLines.push(ln);
-            }
-          }
-          finalBody = rewrittenLines.join('\n') + '\n';
-        }
-      }
-    }
-
-    if (env?.PLAYLIST_CACHE && kvCacheKey) {
-      await env.PLAYLIST_CACHE.put(kvCacheKey, finalBody, {
-        expirationTtl: CLEAN_CACHE_TTL_SECONDS
-      });
-    }
-
-    return new Response(finalBody, {
+    return new Response(cleanRes.body, {
       status: 200,
-      headers: corsHeaders({
-        'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
-        'Cache-Control': 'public, max-age=300',
-        'X-Content-Type-Options': 'nosniff',
-        'X-AdClean-Cache': 'MISS',
-        'X-AdClean-Is-Master': String(cleaned.isMaster),
-        'X-AdClean-Removed-Ads': String(cleaned.removedAds),
-        'X-AdClean-Restored-Banners': String(cleaned.restoredBanners),
-        'X-AdClean-Unwrap-Png': String(fakePngStripped)
-      })
+      headers: corsHeaders(cleanHeaders)
     });
   }
 };

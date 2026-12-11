@@ -7,6 +7,18 @@ const META_TTL_MS = 6 * 60 * 60 * 1000;
 const DETAIL_TTL_MS = 15 * 60 * 1000;
 const KV_META_TTL_S = 12 * 60 * 60;
 const KV_DETAIL_TTL_S = 20 * 60;
+const KV_NOTFOUND_TTL_S = 30 * 60;
+
+function withTimeout(promise, timeoutMs, fallback = []) {
+  let timer;
+  const timeoutPromise = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(fallback), timeoutMs);
+  });
+  return Promise.race([
+    Promise.resolve(promise).catch(() => fallback),
+    timeoutPromise
+  ]).finally(() => clearTimeout(timer));
+}
 
 function getCached(map, key, ttlMs) {
   const hit = map.get(key);
@@ -58,16 +70,55 @@ async function setCacheLayered(map, key, val, kv, kvKey, kvTtlS) {
 export function buildManifest() {
   return {
     id: 'org.acb9x.vietstream.adclean',
-    version: '1.8.0',
+    version: '1.9.0',
     name: 'Phim Việt',
     description:
-      'Nguồn phim Việt 100% Cloud cho cả PC, Điện thoại & Google TV (YanHH3D 4K + Sv2 đa CDN, HHDragon 4K/FHD Thuyết Minh dự phòng, KKphim, HHTQ.net, HHHTQ, Phim4K) — tải trực tiếp BYTERANGE siêu tốc, khớp nhiều mùa TMDB/IMDb/Kitsu, lọc sạch QC và tự nối tập.',
+      'Nguồn phim Việt 100% Cloud cho cả PC, Điện thoại & Google TV (YanHH3D 4K + Sv2 đa CDN, HHDragon 4K/FHD Thuyết Minh dự phòng, KKphim, HHTQ.net, HHHTQ, Phim4K) — tự động nạp ẩn tập tiếp theo siêu tốc, tải trực tiếp BYTERANGE, khớp nhiều mùa TMDB/IMDb/Kitsu, lọc sạch QC và tự nối tập.',
     logo: 'https://raw.githubusercontent.com/acb9x/vietstream-adclean/main/nuvio-plugin/logo.svg',
     resources: ['stream'],
     types: ['movie', 'series'],
     idPrefixes: ['tt', 'tmdb:', 'kitsu:'],
     catalogs: []
   };
+}
+
+export function normalizeStremioId(rawId) {
+  try {
+    return decodeURIComponent(String(rawId || '')).replace(/\.json$/i, '').trim();
+  } catch {
+    return String(rawId || '').replace(/\.json$/i, '').trim();
+  }
+}
+
+export function computeNextEpisodeId(rawId) {
+  const canonical = normalizeStremioId(rawId);
+  if (!canonical) return null;
+  if (canonical.startsWith('tmdb:')) {
+    const parts = canonical.slice(5).split(':');
+    if (parts.length < 3) return null;
+    const ep = parseInt(parts[2], 10);
+    if (!Number.isFinite(ep) || ep < 1 || ep >= 5000) return null;
+    return `tmdb:${parts[0]}:${parts[1]}:${ep + 1}`;
+  }
+  if (canonical.startsWith('kitsu:')) {
+    const parts = canonical.slice(6).split(':');
+    if (parts.length >= 3) {
+      const ep = parseInt(parts[2], 10);
+      if (!Number.isFinite(ep) || ep < 1 || ep >= 5000) return null;
+      return `kitsu:${parts[0]}:${parts[1]}:${ep + 1}`;
+    }
+    if (parts.length === 2) {
+      const ep = parseInt(parts[1], 10);
+      if (!Number.isFinite(ep) || ep < 1 || ep >= 5000) return null;
+      return `kitsu:${parts[0]}:${ep + 1}`;
+    }
+    return null;
+  }
+  const parts = canonical.split(':');
+  if (parts.length < 3) return null;
+  const ep = parseInt(parts[2], 10);
+  if (!Number.isFinite(ep) || ep < 1 || ep >= 5000) return null;
+  return `${parts[0]}:${parts[1]}:${ep + 1}`;
 }
 
 export function parseStremioId(rawId) {
@@ -144,14 +195,17 @@ export function buildStremioStream({
   audio,
   quality,
   rawUrl,
-  serverNote = ''
+  serverNote = '',
+  seriesId = ''
 }) {
   const q = quality || 'HD';
   const a = audio || 'Vietsub';
+  const bg = makeBingeGroup(provName, a, q);
+  const sidParam = seriesId ? `&sid=${encodeURIComponent(seriesId)}&bg=${encodeURIComponent(bg)}` : '';
   const isDirectVideo = /\.(?:mp4|mkv|webm)(?:$|\?)/i.test(rawUrl);
   const playUrl = isDirectVideo
     ? rawUrl
-    : `${origin}/clean.m3u8?url=${encodeURIComponent(rawUrl)}${referer ? `&ref=${encodeURIComponent(referer)}` : ''}`;
+    : `${origin}/clean.m3u8?url=${encodeURIComponent(rawUrl)}${referer ? `&ref=${encodeURIComponent(referer)}` : ''}${sidParam}`;
 
   const reqHeaders = { 'User-Agent': UA };
   if (referer) reqHeaders.Referer = referer;
@@ -163,7 +217,7 @@ export function buildStremioStream({
     description: `${titleLine}\n🛡️ Sạch QC · Tự nối tập`,
     url: playUrl,
     behaviorHints: {
-      bingeGroup: makeBingeGroup(provName, a, q),
+      bingeGroup: bg,
       notWebReady: true,
       proxyHeaders: {
         request: reqHeaders
@@ -553,7 +607,7 @@ function parseKkphimDetail(d) {
   };
 }
 
-async function kkphimStreams(info, season, episode, origin, kv = null) {
+async function kkphimStreams(info, season, episode, origin, kv = null, seriesId = '') {
   const api = 'https://phimapi.com';
   const referer = 'https://kkphim2.com/';
   const headers = { 'User-Agent': UA, Referer: 'https://phimapi.com/' };
@@ -563,14 +617,16 @@ async function kkphimStreams(info, season, episode, origin, kv = null) {
   const seriesCacheKey = `kkphim:${info.tmdbId || info.titles[0]}:${info.year}:${targetSeason}:${isSeries}`;
   const kvKey = `d2:${seriesCacheKey}`;
   let detail = await getCacheLayered(detailCache, seriesCacheKey, DETAIL_TTL_MS, kv, kvKey);
+  if (detail?.__notFound) return [];
 
   if (!detail) {
     const searchTitles = info.titles.slice(0, 2);
     const searchResults = await Promise.all(
       searchTitles.map((t) =>
-        fetchJson(`${api}/v1/api/tim-kiem?keyword=${encodeURIComponent(t)}&page=1&limit=30`, headers, 6500)
+        fetchJson(`${api}/v1/api/tim-kiem?keyword=${encodeURIComponent(t)}&page=1&limit=30`, headers, 5000)
       )
     );
+    const anyResponded = searchResults.some(Boolean);
     const items = [];
     for (const d of searchResults) {
       for (const i of d?.data?.items || []) {
@@ -589,7 +645,7 @@ async function kkphimStreams(info, season, episode, origin, kv = null) {
     }
     const cands = rankCandidates(items, info, targetSeason, isSeries);
     for (const cand of cands) {
-      const d = await fetchJson(`${api}/phim/${encodeURIComponent(cand.slug)}`, headers, 6500);
+      const d = await fetchJson(`${api}/phim/${encodeURIComponent(cand.slug)}`, headers, 5000);
       const parsed = parseKkphimDetail(d);
       if (!parsed) continue;
       detail = parsed;
@@ -599,16 +655,20 @@ async function kkphimStreams(info, season, episode, origin, kv = null) {
 
     // Fallback: Direct KKphim TMDB lookup when search missed
     if (!detail && info.tmdbId) {
-      const direct = await fetchJson(`${api}/tmdb/${info.mediaType}/${encodeURIComponent(info.tmdbId)}`, headers, 5500);
+      const direct = await fetchJson(`${api}/tmdb/${info.mediaType}/${encodeURIComponent(info.tmdbId)}`, headers, 4500);
       const parsed = parseKkphimDetail(direct);
       if (parsed && (!isSeries || parsed.tmdbSeason == null || parsed.tmdbSeason === targetSeason)) {
         detail = parsed;
         await setCacheLayered(detailCache, seriesCacheKey, detail, kv, kvKey, KV_DETAIL_TTL_S);
       }
     }
+
+    if (!detail && anyResponded) {
+      await setCacheLayered(detailCache, seriesCacheKey, { __notFound: true }, kv, kvKey, KV_NOTFOUND_TTL_S);
+    }
   }
 
-  if (!detail) return [];
+  if (!detail || detail.__notFound) return [];
   const isMovie = detail.type !== 'series';
   const out = [];
   for (const server of detail.servers) {
@@ -625,7 +685,8 @@ async function kkphimStreams(info, season, episode, origin, kv = null) {
         epLabel: isMovie ? ep.name || 'Full' : `Tập ${episode}`,
         audio: detectAudio(server.serverName, detectAudio(detail.lang, 'Vietsub')),
         quality: qualityFromText(ep.filename || ep.name, detail.quality),
-        rawUrl
+        rawUrl,
+        seriesId
       })
     );
   }
@@ -642,7 +703,7 @@ async function resolveVsmovEmbed(embedUrl, referer) {
   return m ? m[0] : null;
 }
 
-async function phim4kStreams(info, season, episode, origin, kv = null) {
+async function phim4kStreams(info, season, episode, origin, kv = null, seriesId = '') {
   const api = 'https://vsmov.com/api';
   const referer = 'https://vsmov.com/';
   const headers = { 'User-Agent': UA, Referer: referer };
@@ -652,13 +713,15 @@ async function phim4kStreams(info, season, episode, origin, kv = null) {
   const cacheKey = `phim4k:${info.tmdbId || info.titles[0]}:${info.year}:${targetSeason}:${isSeries}`;
   const kvKey = `d2:${cacheKey}`;
   let detail = await getCacheLayered(detailCache, cacheKey, DETAIL_TTL_MS, kv, kvKey);
+  if (detail?.__notFound) return [];
 
   if (!detail) {
     const searchResults = await Promise.all(
       info.titles.slice(0, 2).map((t) =>
-        fetchJson(`${api}/tim-kiem?keyword=${encodeURIComponent(t)}&page=1`, headers, 6500)
+        fetchJson(`${api}/tim-kiem?keyword=${encodeURIComponent(t)}&page=1`, headers, 5000)
       )
     );
+    const anyResponded = searchResults.some(Boolean);
     const items = [];
     for (const d of searchResults) {
       for (const i of d?.items || d?.data?.items || []) {
@@ -677,7 +740,7 @@ async function phim4kStreams(info, season, episode, origin, kv = null) {
     }
     const cands = rankCandidates(items, info, targetSeason, isSeries);
     for (const cand of cands) {
-      const d = await fetchJson(`${api}/phim/${encodeURIComponent(cand.slug)}`, headers, 6500);
+      const d = await fetchJson(`${api}/phim/${encodeURIComponent(cand.slug)}`, headers, 5000);
       const m = d?.movie || d?.data?.movie;
       if (!m) continue;
       const eps = d.episodes || d?.data?.episodes || [];
@@ -700,9 +763,12 @@ async function phim4kStreams(info, season, episode, origin, kv = null) {
       await setCacheLayered(detailCache, cacheKey, detail, kv, kvKey, KV_DETAIL_TTL_S);
       break;
     }
+    if (!detail && anyResponded) {
+      await setCacheLayered(detailCache, cacheKey, { __notFound: true }, kv, kvKey, KV_NOTFOUND_TTL_S);
+    }
   }
 
-  if (!detail) return [];
+  if (!detail || detail.__notFound) return [];
   const isMovie = detail.type !== 'series';
   const hasDedicated4k = detail.servers.some((s) => /\b4k\b|2160/i.test(s.serverName));
   const labelCounts = new Map();
@@ -743,7 +809,8 @@ async function phim4kStreams(info, season, episode, origin, kv = null) {
         audio: r.audio,
         quality: r.quality,
         rawUrl: r.rawUrl,
-        serverNote
+        serverNote,
+        seriesId
       })
     );
   }
@@ -891,14 +958,16 @@ export function findYanFallbackEpisodeLink(html, slug, epNum, isVietsub, isMovie
   return movieMatch || suffixedMatch || rangeMatch || null;
 }
 
-async function yanhh3dStreams(info, season, episode, origin, kv = null) {
+async function yanhh3dStreams(info, season, episode, origin, kv = null, seriesId = '') {
   const isSeries = info.mediaType === 'tv';
   const cacheKey = `yanhh3d:${info.tmdbId || info.titles[0]}:${season}:${isSeries}`;
   const kvKey = `d2:${cacheKey}`;
   let matched = await getCacheLayered(detailCache, cacheKey, META_TTL_MS, kv, kvKey);
+  if (matched?.__notFound) return [];
 
   if (!matched) {
     let found = null;
+    let anyResponded = false;
     for (const root of YAN_ROOTS) {
       const headers = {
         'User-Agent': UA,
@@ -910,10 +979,11 @@ async function yanhh3dStreams(info, season, episode, origin, kv = null) {
           fetchJson(
             `${root}/ajax/search/suggest?ajaxSearch=1&keysearch=${encodeURIComponent(t)}`,
             headers,
-            5500
+            5000
           )
         )
       );
+      if (results.some(Boolean)) anyResponded = true;
       const items = [];
       for (const r of results) {
         if (r?.data) items.push(...parseYanSearchResults(r.data, root));
@@ -925,7 +995,12 @@ async function yanhh3dStreams(info, season, episode, origin, kv = null) {
         break;
       }
     }
-    if (!found) return [];
+    if (!found) {
+      if (anyResponded) {
+        await setCacheLayered(detailCache, cacheKey, { __notFound: true }, kv, kvKey, KV_NOTFOUND_TTL_S);
+      }
+      return [];
+    }
     matched = found;
     await setCacheLayered(detailCache, cacheKey, matched, kv, kvKey, KV_META_TTL_S);
   }
@@ -992,13 +1067,15 @@ async function yanhh3dStreams(info, season, episode, origin, kv = null) {
       if (count > 2) continue;
       tierCounts.set(q, count);
       const isBackup = count > 1;
-      const playUrl = `${origin}/yan.m3u8?src=${encodeURIComponent(btn.url)}&ref=${encodeURIComponent(page.epUrl)}`;
+      const bg = makeBingeGroup(isBackup ? 'YanHH3D-Sv2' : 'YanHH3D', page.audio, q);
+      const sidParam = seriesId ? `&sid=${encodeURIComponent(seriesId)}&bg=${encodeURIComponent(bg)}` : '';
+      const playUrl = `${origin}/yan.m3u8?src=${encodeURIComponent(btn.url)}&ref=${encodeURIComponent(page.epUrl)}${sidParam}`;
       out.push({
         name: `${isBackup ? 'YanHH3D Sv2' : 'YanHH3D'}\n${q} · ${page.audio}`,
         description: `${page.epLabel} • ${matched.name} (${btn.label}${isBackup ? ' · Dự phòng CDN' : ''})\n🛡️ Sạch QC · Tự nối tập`,
         url: playUrl,
         behaviorHints: {
-          bingeGroup: makeBingeGroup(isBackup ? 'YanHH3D-Sv2' : 'YanHH3D', page.audio, q),
+          bingeGroup: bg,
           notWebReady: true
         }
       });
@@ -1156,30 +1233,40 @@ export function parseHhDragonSubServers(html) {
   return out;
 }
 
-async function hhdragonStreams(info, season, episode, origin, kv = null) {
+async function hhdragonStreams(info, season, episode, origin, kv = null, seriesId = '') {
   const isSeries = info.mediaType === 'tv';
   const headers = { 'User-Agent': UA, Referer: `${HHDRAGON_ORIGIN}/` };
   const cacheKey = `hhdragon:${info.tmdbId || info.titles[0]}:${season}:${isSeries}`;
   const kvKey = `d2:${cacheKey}`;
   let cached = await getCacheLayered(detailCache, cacheKey, DETAIL_TTL_MS, kv, kvKey);
+  if (cached?.__notFound) return [];
 
   if (!cached) {
     const pages = await Promise.all(
       info.titles.slice(0, 2).map((t) =>
-        fetchText(`${HHDRAGON_ORIGIN}/?s=${encodeURIComponent(t)}`, headers, 6500)
+        fetchText(`${HHDRAGON_ORIGIN}/?s=${encodeURIComponent(t)}`, headers, 5000)
       )
     );
+    const anyResponded = pages.some(Boolean);
     const items = [];
     for (const html of pages) {
       if (html) items.push(...parseHhDragonSearchResults(html));
     }
     const cands = rankCandidates(items, info.titles, null, season, isSeries);
-    if (!cands.length) return [];
+    if (!cands.length) {
+      if (anyResponded) {
+        await setCacheLayered(detailCache, cacheKey, { __notFound: true }, kv, kvKey, KV_NOTFOUND_TTL_S);
+      }
+      return [];
+    }
     const matched = cands[0];
-    const detailHtml = await fetchText(`${HHDRAGON_ORIGIN}/${matched.slug}/`, headers, 6500);
+    const detailHtml = await fetchText(`${HHDRAGON_ORIGIN}/${matched.slug}/`, headers, 5000);
     if (!detailHtml) return [];
     const groups = extractHhDragonEpisodeGroups(detailHtml);
-    if (!groups.length) return [];
+    if (!groups.length) {
+      await setCacheLayered(detailCache, cacheKey, { __notFound: true }, kv, kvKey, KV_NOTFOUND_TTL_S);
+      return [];
+    }
     cached = { matched, groups };
     await setCacheLayered(detailCache, cacheKey, cached, kv, kvKey, KV_DETAIL_TTL_S);
   }
@@ -1191,7 +1278,7 @@ async function hhdragonStreams(info, season, episode, origin, kv = null) {
 
   const resolvedPages = await Promise.all(
     epLinks.map(async (ep) => {
-      const watchHtml = await fetchText(ep.url, headers, 6500);
+      const watchHtml = await fetchText(ep.url, headers, 4500);
       if (!watchHtml) return [];
       const btns = [];
       const seenUrls = new Set();
@@ -1207,12 +1294,22 @@ async function hhdragonStreams(info, season, episode, origin, kv = null) {
       const svM = watchHtml.match(/"server"\s*:\s*"?(\d+)"?/);
       const subsvs = parseHhDragonSubServers(watchHtml);
 
-      if (postIdM && epSlugM && subsvs.length) {
+      // Avoid redundant WordPress admin-ajax calls: if default 1080 URL is already present,
+      // only query 4K sub-servers (if any); otherwise query at most 1x 4K + 1x 1080.
+      const subsvsToQuery = [];
+      const first4k = subsvs.find((sv) => /4k/i.test(sv.label));
+      if (first4k) subsvsToQuery.push(first4k);
+      if (!defUrl) {
+        const first1080 = subsvs.find((sv) => /1080/i.test(sv.label));
+        if (first1080) subsvsToQuery.push(first1080);
+      }
+
+      if (postIdM && epSlugM && subsvsToQuery.length) {
         const postId = postIdM[1];
         const epSlug = epSlugM[1];
         const serverId = svM ? svM[1] : '0';
         const subResults = await Promise.all(
-          subsvs.slice(0, 4).map(async (sv) => {
+          subsvsToQuery.map(async (sv) => {
             const ajaxUrl =
               `${HHDRAGON_ORIGIN}/wp-admin/admin-ajax.php?action=halim_player` +
               `&episode_slug=${encodeURIComponent(epSlug)}&server_id=${encodeURIComponent(serverId)}` +
@@ -1220,7 +1317,7 @@ async function hhdragonStreams(info, season, episode, origin, kv = null) {
             const body = await fetchText(
               ajaxUrl,
               { 'User-Agent': UA, Referer: ep.url, 'X-Requested-With': 'XMLHttpRequest' },
-              5500
+              4000
             );
             const url = extractHhDragonPlayerUrl(body);
             return url ? { url, label: sv.label } : null;
@@ -1241,13 +1338,15 @@ async function hhdragonStreams(info, season, episode, origin, kv = null) {
         const q = yanButtonQuality(btn.label);
         if (q === 'HD' || picked.has(q)) continue;
         picked.add(q);
-        const playUrl = `${origin}/yan.m3u8?src=${encodeURIComponent(btn.url)}&ref=${encodeURIComponent(ep.url)}`;
+        const bg = makeBingeGroup('HHDragon', ep.audio, q);
+        const sidParam = seriesId ? `&sid=${encodeURIComponent(seriesId)}&bg=${encodeURIComponent(bg)}` : '';
+        const playUrl = `${origin}/yan.m3u8?src=${encodeURIComponent(btn.url)}&ref=${encodeURIComponent(ep.url)}${sidParam}`;
         pageStreams.push({
           name: `HHDragon\n${q} · ${ep.audio}`,
           description: `${ep.epLabel} • ${matched.name} (${btn.label} · Dự phòng)\n🛡️ Sạch QC · Tự nối tập`,
           url: playUrl,
           behaviorHints: {
-            bingeGroup: makeBingeGroup('HHDragon', ep.audio, q),
+            bingeGroup: bg,
             notWebReady: true
           }
         });
@@ -1354,27 +1453,34 @@ export function extractHhtqNetMediaUrl(rawResponse) {
   return m ? m[0].replace(/\\\//g, '/') : null;
 }
 
-async function hoathinhtqStreams(info, season, episode, origin, kv = null) {
+async function hoathinhtqStreams(info, season, episode, origin, kv = null, seriesId = '') {
   const isSeries = info.mediaType === 'tv';
   const headers = { 'User-Agent': UA, Referer: `${HHTQ_NET_ORIGIN}/` };
   const cacheKey = `hhtqnet:${info.tmdbId || info.titles[0]}:${season}:${isSeries}`;
   const kvKey = `d2:${cacheKey}`;
   let cached = await getCacheLayered(detailCache, cacheKey, DETAIL_TTL_MS, kv, kvKey);
+  if (cached?.__notFound) return [];
 
   if (!cached) {
     const pages = await Promise.all(
       info.titles.slice(0, 2).map((t) =>
-        fetchText(`${HHTQ_NET_ORIGIN}/?s=${encodeURIComponent(t)}`, headers, 8000)
+        fetchText(`${HHTQ_NET_ORIGIN}/?s=${encodeURIComponent(t)}`, headers, 5500)
       )
     );
+    const anyResponded = pages.some(Boolean);
     const items = [];
     for (const html of pages) {
       if (html) items.push(...parseHhtqNetSearchResults(html));
     }
     const cands = rankCandidates(items, info.titles, null, season, isSeries);
-    if (!cands.length) return [];
+    if (!cands.length) {
+      if (anyResponded) {
+        await setCacheLayered(detailCache, cacheKey, { __notFound: true }, kv, kvKey, KV_NOTFOUND_TTL_S);
+      }
+      return [];
+    }
     const matched = cands[0];
-    const detailHtml = await fetchText(`${HHTQ_NET_ORIGIN}/${matched.slug}`, headers, 8000);
+    const detailHtml = await fetchText(`${HHTQ_NET_ORIGIN}/${matched.slug}`, headers, 5500);
     if (!detailHtml) return [];
     const allLinks = extractAllHhtqNetEpisodeLinks(detailHtml);
     cached = { matched, allLinks };
@@ -1388,7 +1494,7 @@ async function hoathinhtqStreams(info, season, episode, origin, kv = null) {
 
   const resolved = await Promise.all(
     epLinks.slice(0, 2).map(async (ep) => {
-      const watchHtml = await fetchText(ep.url, headers, 8000);
+      const watchHtml = await fetchText(ep.url, headers, 5000);
       if (!watchHtml) return null;
       const nonceM = watchHtml.match(/ajax_player\s*=\s*\{[^}]*"nonce"\s*:\s*"([^"]+)"/);
       const postIdM = watchHtml.match(/"post_id"\s*:\s*(\d+)/);
@@ -1401,7 +1507,7 @@ async function hoathinhtqStreams(info, season, episode, origin, kv = null) {
       const playerRes = await fetchText(
         playerUrl,
         { 'User-Agent': UA, Referer: ep.url, 'X-Requested-With': 'XMLHttpRequest' },
-        8000
+        5000
       );
       const rawUrl = extractHhtqNetMediaUrl(playerRes);
       if (!rawUrl) return null;
@@ -1414,7 +1520,8 @@ async function hoathinhtqStreams(info, season, episode, origin, kv = null) {
         epLabel: ep.epLabel,
         audio: ep.audio,
         quality,
-        rawUrl
+        rawUrl,
+        seriesId
       });
     })
   );
@@ -1561,23 +1668,30 @@ async function hhhtqTeamStreams(info, season, episode, kv = null) {
   const cacheKey = `hhhtqteam:${info.tmdbId || info.titles[0]}:${season}:${isSeries}`;
   const kvKey = `d2:${cacheKey}`;
   let cached = await getCacheLayered(detailCache, cacheKey, DETAIL_TTL_MS, kv, kvKey);
+  if (cached?.__notFound) return [];
 
   if (!cached) {
     const pages = await Promise.all(
       info.titles.slice(0, 2).map((t) =>
-        fetchText(`${HHHTQ_TEAM_ORIGIN}/vod/search/?wd=${encodeURIComponent(t)}`, headers, 6500)
+        fetchText(`${HHHTQ_TEAM_ORIGIN}/vod/search/?wd=${encodeURIComponent(t)}`, headers, 5000)
       )
     );
+    const anyResponded = pages.some(Boolean);
     const items = [];
     for (const html of pages) {
       if (html) items.push(...parseHhhtqTeamSearchResults(html));
     }
     const filtered = isSeries ? items.filter((i) => !i.isMovieTag) : items;
     const cands = rankCandidates(filtered, info.titles, info.year, season, isSeries);
-    if (!cands.length) return [];
+    if (!cands.length) {
+      if (anyResponded) {
+        await setCacheLayered(detailCache, cacheKey, { __notFound: true }, kv, kvKey, KV_NOTFOUND_TTL_S);
+      }
+      return [];
+    }
     const matched = cands[0];
     const detailUrl = `${HHHTQ_TEAM_ORIGIN}/phim/${matched.slug}/`;
-    const detailHtml = await fetchText(detailUrl, headers, 6500);
+    const detailHtml = await fetchText(detailUrl, headers, 5000);
     if (!detailHtml) return [];
     const epLists = extractHhhtqTeamLists(detailHtml);
     cached = { matched, detailUrl, epLists };
@@ -1633,23 +1747,36 @@ export function canonicalStreamKey(rawUrl) {
   return String(rawUrl || '');
 }
 
-export async function getStremioStreams(stremioType, rawId, origin, tmdbApiKey = '', kv = null) {
-  const parsed = parseStremioId(rawId);
+export async function getStremioStreams(
+  stremioType,
+  rawId,
+  origin,
+  tmdbApiKey = '',
+  kv = null,
+  options = {}
+) {
+  const canonicalId = normalizeStremioId(rawId);
+  const seriesId = stremioType === 'series' ? canonicalId : '';
+  const parsed = parseStremioId(canonicalId);
   const info = await resolveMetadata(stremioType, parsed, tmdbApiKey, kv);
   if (!info?.titles?.length) return [];
+
+  const isPrefetch = Boolean(options?.isPrefetch);
+  const primaryMs = isPrefetch ? 6500 : 4500;
+  const backupMs = isPrefetch ? 6500 : 3500;
 
   const runDonghua = info.isAnimation !== false;
   const tasks = [];
   if (runDonghua) {
-    tasks.push(yanhh3dStreams(info, parsed.season, parsed.episode, origin, kv));
-    tasks.push(hhdragonStreams(info, parsed.season, parsed.episode, origin, kv));
+    tasks.push(withTimeout(yanhh3dStreams(info, parsed.season, parsed.episode, origin, kv, seriesId), primaryMs));
+    tasks.push(withTimeout(hhdragonStreams(info, parsed.season, parsed.episode, origin, kv, seriesId), backupMs));
   }
-  tasks.push(kkphimStreams(info, parsed.season, parsed.episode, origin, kv));
+  tasks.push(withTimeout(kkphimStreams(info, parsed.season, parsed.episode, origin, kv, seriesId), primaryMs));
   if (runDonghua) {
-    tasks.push(hoathinhtqStreams(info, parsed.season, parsed.episode, origin, kv));
-    tasks.push(hhhtqTeamStreams(info, parsed.season, parsed.episode, kv));
+    tasks.push(withTimeout(hoathinhtqStreams(info, parsed.season, parsed.episode, origin, kv, seriesId), backupMs));
+    tasks.push(withTimeout(hhhtqTeamStreams(info, parsed.season, parsed.episode, kv), backupMs));
   }
-  tasks.push(phim4kStreams(info, parsed.season, parsed.episode, origin, kv));
+  tasks.push(withTimeout(phim4kStreams(info, parsed.season, parsed.episode, origin, kv, seriesId), backupMs));
 
   const results = await Promise.allSettled(tasks);
 
