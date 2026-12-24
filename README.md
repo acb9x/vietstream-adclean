@@ -1,3 +1,5 @@
+[English](README.en.md)
+
 # VietStream AdClean — Addon Phim Việt 100% Cloud (Cloudflare Workers)
 
 [![CI](https://github.com/acb9x/vietstream-adclean/actions/workflows/ci.yml/badge.svg)](https://github.com/acb9x/vietstream-adclean/actions/workflows/ci.yml)
